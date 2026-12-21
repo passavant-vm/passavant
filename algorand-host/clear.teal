@@ -1,0 +1,3 @@
+#pragma version 13
+// Aucun état local : rien à effacer.
+pushint 1

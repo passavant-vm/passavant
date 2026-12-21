@@ -1,0 +1,22 @@
+Passavant
+Copyright 2026 matter-x
+
+Ce dépôt contient ou utilise du code de tiers, sous leurs propres licences :
+
+- OpenZeppelin Contracts 5.x (MIT) : importé par contracts/PivotHostBase.sol et contracts/MockToken.sol (paquet npm, non recopié).
+- Dépendances npm de développement (non recopiées, installées par npm install) :
+  @ethereumjs/* (MPL-2.0), ethers (MIT), solc (solc-js MIT ; le compilateur Solidity qu'il contient est GPL-3.0,
+  utilisé seulement comme outil), @solana/web3.js (MIT ; dépend de rpc-websockets, LGPL-3.0), xrpl (ISC),
+  @lucid-evolution/lucid (MIT), @openzeppelin/contracts (MIT).
+- ton-host : @ton/core, @ton/crypto, @ton/sandbox, @ton-community/func-js (MIT).
+- algorand-host : algosdk (MIT).
+- Interpréteurs Rust/Move/Cairo/Aiken (crates et paquets téléchargés à la compilation, non recopiés) : odra (MIT),
+  cosmwasm-std (Apache-2.0), near-sdk (MIT OR Apache-2.0), soroban-sdk (Apache-2.0), ic-cdk / candid (Apache-2.0),
+  solana-program (Apache-2.0), Aptos Framework et Sui Framework (Apache-2.0), aiken-lang/stdlib (Apache-2.0),
+  Cairo / starknet (Apache-2.0).
+- navigateur/assemblage/cardano : assemble @emurgo/cardano-serialization-lib-browser (MIT). Le résultat
+  (navigateur/cardano-csl.mjs, .wasm) n'est pas versionné.
+- navigateur/assemblage/meteor : assemble @meteorwallet/sdk (licence NON DÉCLARÉE dans son paquet npm). Le résultat
+  (navigateur/meteor-near.mjs) n'est pas versionné. Vérifiez sa licence avant de le redistribuer.
+- src/gen-clarity.ts contient la phrase mnémonique publique du réseau de développement par défaut de Clarinet
+  (comptes de test sans valeur, connus de tous).

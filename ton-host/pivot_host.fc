@@ -1,0 +1,1258 @@
+;; PivotHost — interpréteur du format pivot pour la famille TON (TVM), écrit en FunC.
+;;
+;; Le MÊME programme (« PV1 », produit par src/bytecode.ts) que celui donné aux interpréteurs
+;; EVM, Casper, Solana et Cardano est déposé ici une fois, puis exécuté tel quel. Les mots de
+;; 256 bits du pivot tiennent dans les entiers de 257 bits de la TVM.
+;;
+;; Ce que TON impose, et ce que ce contrat en fait :
+;; - un appel est un message interne ; un échec est une exception TVM (code de sortie
+;;   256 + sélecteur mod 65000), donc rien n'est écrit et le message revient à l'appelant ;
+;; - la valeur renvoyée part dans le message de réponse à l'appelant (OP_RESULT), les
+;;   événements dans des messages sortants externes (journal) ;
+;; - tout l'état est un arbre de cellules : dictionnaires à clés de 256 bits ;
+;; - une cellule tient 1 023 bits : le programme est un dictionnaire de tranches de 120 octets
+;;   (prises tous les 80 octets : elles se recouvrent, aucune instruction n'est coupée),
+;;   les arguments et les listes des chaînes de cellules de 3 mots, les textes longs des
+;;   chaînes de cellules d'octets ;
+;; - `caller` est le hash (256 bits) de l'adresse de l'expéditeur, chaîne de travail 0 seulement ;
+;; - le montant joint est annoncé dans le message ; la valeur du message doit le couvrir, plus la
+;;   commission de l'hôte et une provision de gaz ; le reste est rendu avec la réponse ;
+;; - `now` est l'heure du bloc ; `hash` est SHA-256 (HASHEXT), les clés dérivées keccak-256 ;
+;; - plusieurs signataires : chaque cosignataire envoie d'abord un message d'accord (OP_APPROVE)
+;;   pour un appel précis ; l'appel le consomme ;
+;; - jetons (jettons) : NON pris en charge (opcodes 0x61, 0x66, 0x67, 0x68 → NotPorted).
+;;
+;; NON AUDITÉ. Ne pas y déposer de valeur réelle.
+#pragma version >=0.4.0;
+
+;; ───────────────────────────── primitives TVM (pas de stdlib : seulement ce qui sert)
+
+forall X -> X null() asm "PUSHNULL";
+tuple empty_tuple() asm "NIL";
+int tlen(tuple t) asm "TLEN";
+tuple itpush(tuple t, int v) asm "TPUSH";
+tuple btpush(tuple t, builder v) asm "TPUSH";
+int iat(tuple t, int i) asm "INDEXVAR";
+tuple iset(tuple t, int v, int i) asm "SETINDEXVAR";
+;; pile de l'interpréteur et listes : paires chaînées (CONS), moins chères qu'un tuple qui grandit
+tuple push(int v, tuple st) asm "CONS";
+(tuple, int) ~pop(tuple st) asm( -> 1 0) "UNCONS";
+tuple tcons(tuple v, tuple st) asm "CONS";
+(tuple, tuple) ~tpop(tuple st) asm( -> 1 0) "UNCONS";
+tuple bcons(builder v, tuple st) asm "CONS";
+(tuple, builder) ~bpop(tuple st) asm( -> 1 0) "UNCONS";
+
+builder begin_cell() asm "NEWC";
+cell end_cell(builder b) asm "ENDC";
+slice begin_parse(cell c) asm "CTOS";
+builder store_coins(builder b, int x) asm "STGRAMS";
+builder store_ref(builder b, cell c) asm(c b) "STREF";
+builder store_dict(builder b, cell c) asm(c b) "STDICT";
+(slice, int) ~load_coins(slice s) asm( -> 1 0) "LDGRAMS";
+(slice, cell) ~load_ref(slice s) asm( -> 1 0) "LDREF";
+cell preload_ref(slice s) asm "PLDREF";
+(slice, cell) ~load_dict(slice s) asm( -> 1 0) "LDDICT";
+(slice, cell) ~load_maybe_ref(slice s) asm( -> 1 0) "LDOPTREF";
+(slice, slice) ~load_msg_addr(slice s) asm( -> 1 0) "LDMSGADDR";
+slice skip_bits(slice s, int len) asm "SDSKIPFIRST";
+int slice_bits(slice s) asm "SBITS";
+int slice_refs(slice s) asm "SREFS";
+int cell_hash(cell c) asm "HASHCU";
+(int, int) parse_std_addr(slice s) asm "REWRITESTDADDR";
+slice my_address() asm "MYADDR";
+int now() asm "NOW";
+cell get_data() asm "c4 PUSH";
+() set_data(cell c) impure asm "c4 POP";
+() send_raw_message(cell msg, int mode) impure asm "SENDRAWMSG";
+() raw_reserve(int amount, int mode) impure asm "RAWRESERVE";
+int min(int x, int y) asm "MIN";
+int abs(int x) asm "ABS";
+
+(slice, int) udict_get?(cell dict, int key_len, int index) asm(index dict key_len) "DICTUGET" "NULLSWAPIFNOT";
+cell udict_set_builder(cell dict, int key_len, int index, builder value) asm(value index dict key_len) "DICTUSETB";
+(cell, int) udict_delete?(cell dict, int key_len, int index) asm(index dict key_len) "DICTUDEL";
+
+;; arithmétique « silencieuse » : NaN au lieu d'une exception en cas de dépassement des 257 bits
+(int, int) qadd(int a, int b) asm "QADD" "DUP" "ISNAN";
+(int, int) qmul(int a, int b) asm "QMUL" "DUP" "ISNAN";
+;; hachages d'une suite d'octets plus longue qu'une cellule : HASHEXT prend n morceaux sur la pile
+int sha_b1(builder b) asm "ONE" "HASHEXT_SHA256";
+int hash_sha(tuple builders) asm "255 PUSHINT" "EXPLODEVAR" "HASHEXT_SHA256";
+int hash_keccak(tuple builders) asm "255 PUSHINT" "EXPLODEVAR" "HASHEXT_KECCAK256";
+
+;; ───────────────────────────── constantes
+
+;; erreurs : 256 + (4 premiers octets de keccak("Nom()")) mod 65000 — src/run-ton.ts vérifie ces valeurs
+const int ERR_NOT_PORTED = 25661; ;; NotPorted
+const int ERR_NOT_PAYABLE = 17955; ;; NotPayable
+const int ERR_RECORD_MISSING = 54220; ;; RecordMissing
+const int ERR_ARITHMETIC_OVERFLOW = 7308; ;; ArithmeticOverflow
+const int ERR_DIVISION_BY_ZERO = 63859; ;; DivisionByZero
+const int ERR_INCORRECT_NATIVE_AMOUNT = 29484; ;; IncorrectNativeAmount
+const int ERR_MISSING_AUTHORIZATION = 38551; ;; MissingAuthorization
+const int ERR_INSUFFICIENT_BALANCE = 21568; ;; InsufficientBalance
+const int ERR_BAD_PROGRAM = 14304; ;; BadProgram
+const int ERR_UNKNOWN_PROGRAM = 2605; ;; UnknownProgram
+const int ERR_UNKNOWN_ENTRY = 7764; ;; UnknownEntry
+const int ERR_BAD_ARGUMENTS = 49802; ;; BadArguments
+const int ERR_FEE_REQUIRED = 24498; ;; FeeRequired
+const int ERR_NOT_OWNER = 31313; ;; NotOwner
+const int ERR_UNKNOWN_ADDRESS = 10843; ;; UnknownAddress
+const int ERR_CALL_TOO_DEEP = 25728; ;; CallTooDeep
+const int ERR_TEXT_TOO_LONG = 23437; ;; TextTooLong
+const int ERR_INDEX_OUT_OF_BOUNDS = 50165; ;; IndexOutOfBounds
+const int ERR_BAD_SIGNATURE = 52107; ;; BadSignature
+const int ERR_FEE_TOO_HIGH = 51279; ;; FeeTooHigh
+
+const int MASK = 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff;
+const int HALF = 0x8000000000000000000000000000000000000000000000000000000000000000;
+;; le programme est rangé par tranches de 120 octets prises tous les 80 octets (elles se recouvrent
+;; de 40 octets) : la tranche i, feuille i du dictionnaire du programme, commence à l'octet 80 × i
+const int STRIDE = 80;
+;; plafond de la commission par appel (1 TON) : l'exploitant ne peut pas la monter au-delà
+const int MAX_FEE = 1000000000;
+
+const int OP_DEPLOY = 0x50560001;
+const int OP_CALL = 0x50560002;
+const int OP_APPROVE = 0x50560003;
+const int OP_WITHDRAW_FEES = 0x50560004;
+const int OP_SET_FEE = 0x50560005;
+const int OP_DEPLOYED = 0x50561001;
+const int OP_RESULT = 0x50561002;
+const int OP_APPROVED = 0x50561003;
+const int EVENT_TAG = 0x50564556; ;; « PVEV »
+
+;; ───────────────────────────── état du contrat
+
+global int g_owner;         ;; hash de l'adresse de l'exploitant
+global int g_fee;           ;; commission par appel (nanotons)
+global int g_min_gas;       ;; provision de gaz exigée en plus du montant joint et de la commission
+global int g_fees_accrued;  ;; commissions perçues, pas encore retirées
+global int g_count;         ;; nombre de programmes déposés
+global cell g_programs;     ;; id → longueur (16 bits), dictionnaire des tranches
+global cell g_program_of;   ;; adresse de programme → id
+global cell g_native;       ;; id → monnaie native détenue par le programme
+global cell g_store;        ;; emplacement (256 bits) → mot
+global cell g_texts;        ;; mot d'un texte long → longueur (16 bits), ^octets
+global cell g_approvals;    ;; accords de cosignataires en attente
+;; contexte de l'appel en cours
+global int g_me;            ;; hash de l'adresse de ce contrat
+global cell g_code;         ;; tranches du programme en cours
+global int g_ci;            ;; rang de la tranche gardée sous la main
+global slice g_chunk;
+global int g_id;            ;; programme en cours
+global int g_self;          ;; son adresse de programme
+global int g_caller;        ;; qui l'appelle : un compte, ou le programme appelant
+global int g_attached;      ;; montant joint (nul pour un programme appelé)
+global int g_depth;         ;; profondeur des appels entre programmes
+global int g_result;        ;; mot renvoyé par le dernier point d'entrée exécuté
+global tuple g_lists;       ;; listes passées en arguments, bout à bout
+global tuple g_cosigners;   ;; comptes qui ont donné leur accord à cet appel
+global int g_paid;          ;; monnaie native sortie du contrat pendant l'appel
+
+() load_state() impure inline_ref {
+  slice s = get_data().begin_parse();
+  g_owner = s~load_uint(256);
+  g_fee = s~load_coins();
+  g_min_gas = s~load_coins();
+  g_fees_accrued = s~load_coins();
+  g_count = s~load_uint(32);
+  slice a = s~load_ref().begin_parse();
+  g_programs = a~load_dict();
+  g_program_of = a~load_dict();
+  g_native = a~load_dict();
+  slice b = s~load_ref().begin_parse();
+  g_store = b~load_dict();
+  g_texts = b~load_dict();
+  g_approvals = b~load_dict();
+  g_paid = 0;
+  g_ci = -1;
+  g_lists = empty_tuple();
+  g_cosigners = null();
+}
+
+() save_state() impure inline_ref {
+  set_data(begin_cell()
+    .store_uint(g_owner, 256).store_coins(g_fee).store_coins(g_min_gas).store_coins(g_fees_accrued).store_uint(g_count, 32)
+    .store_ref(begin_cell().store_dict(g_programs).store_dict(g_program_of).store_dict(g_native).end_cell())
+    .store_ref(begin_cell().store_dict(g_store).store_dict(g_texts).store_dict(g_approvals).end_cell())
+    .end_cell());
+}
+
+;; Adresse d'un programme : ce qu'il voit comme `self`, ce qu'un programme appelé voit comme
+;; appelant, ce qu'on vise pour l'appeler ou le payer. Personne n'en détient la clé.
+int program_addr(int id) inline_ref {
+  ;; "pivot-program" (13 octets), ce contrat, l'identifiant
+  return sha_b1(begin_cell().store_uint(0x7069766f742d70726f6772616d, 104).store_uint(g_me, 256).store_uint(id, 32));
+}
+
+int native_of(int id) inline_ref {
+  (slice v, int ok) = g_native.udict_get?(32, id);
+  if (ok) {
+    return v~load_coins();
+  }
+  return 0;
+}
+
+() native_set(int id, int v) impure inline_ref {
+  g_native = g_native.udict_set_builder(32, id, begin_cell().store_coins(v));
+}
+
+() fail_with(int selector) impure inline {
+  throw(256 + selector % 65000);
+}
+
+;; ───────────────────────────── lecture du programme
+
+() load_chunk(int i) impure inline_ref {
+  (slice v, int ok) = g_code.udict_get?(16, i);
+  throw_unless(ERR_BAD_PROGRAM, ok);
+  g_chunk = v;
+  g_ci = i;
+}
+
+;; Se place sur l'octet pc du programme : rend la tranche à partir de là, et l'adresse où elle finit.
+;; Les tranches se recouvrent : toute instruction qui commence dans les STRIDE premiers octets d'une
+;; tranche y tient entière (40 octets au plus), donc aucune lecture n'est à cheval sur deux tranches.
+(slice, int) seek(int pc) impure inline_ref {
+  (int i, int o) = pc /% STRIDE;
+  if (i != g_ci) {
+    load_chunk(i);
+  }
+  return (g_chunk.skip_bits(o * 8), i * STRIDE + g_chunk.slice_bits() / 8);
+}
+
+;; n octets (32 au plus) du programme à partir de pc, comme un entier.
+int code_at(int pc, int n) impure inline_ref {
+  (slice s, _) = seek(pc);
+  return s.preload_uint(n * 8);
+}
+
+() set_code(int id) impure inline_ref {
+  (slice v, int ok) = g_programs.udict_get?(32, id);
+  throw_unless(ERR_UNKNOWN_PROGRAM, ok);
+  v~load_uint(16);
+  g_code = v~load_dict();
+  g_ci = -1;
+}
+
+;; ───────────────────────────── état des programmes
+
+int slot_of(int id, int st, int keyed, int key) inline {
+  return sha_b1(begin_cell().store_uint(id, 32).store_uint(st, 8).store_uint(keyed, 8).store_uint(key, 256));
+}
+
+;; Case réelle : sha256(id || emplacement logique). Un programme n'écrit que dans son espace.
+;; Les textes longs sont dans g_texts, pas dans cette table.
+int cell_of(int id, int s) inline {
+  return sha_b1(begin_cell().store_uint(id, 32).store_uint(s, 256));
+}
+
+;; emplacement + n, modulo 2^256
+int addw(int s, int n) inline {
+  if (s > MASK - n) {
+    return s - (MASK - n) - 1;
+  }
+  return s + n;
+}
+
+int sload(int s) inline_ref {
+  (slice v, int ok) = g_store.udict_get?(256, s);
+  if (ok) {
+    return v.preload_uint(256);
+  }
+  return 0;
+}
+
+;; un mot nul n'occupe rien : il est retiré de l'arbre
+() sstore(int s, int v) impure inline_ref {
+  if (v == 0) {
+    (g_store, _) = g_store.udict_delete?(256, s);
+  } else {
+    g_store = g_store.udict_set_builder(256, s, begin_cell().store_uint(v, 256));
+  }
+}
+
+;; ───────────────────────────── arithmétique (mêmes règles que la machine de référence)
+
+int to_signed(int w) inline {
+  if (w >= HALF) {
+    return w - MASK - 1;
+  }
+  return w;
+}
+
+int to_word(int x) inline {
+  if (x < 0) {
+    return x + MASK + 1;
+  }
+  return x;
+}
+
+int wrap_ty(int v, int ty) inline_ref {
+  int n = ty & 0x7f;
+  if ((n == 0) | (n >= 32)) {
+    return v;
+  }
+  int bits = n * 8;
+  int m = (1 << bits) - 1;
+  int low = v & m;
+  if ((ty & 0x80) & (low >> (bits - 1))) {
+    return low | (MASK - m);
+  }
+  return low;
+}
+
+;; Arithmétique vérifiée dans les bornes du type d'origine ; sinon échec avec `selector`.
+;; op : 0 +, 1 -, 2 *, 3 /, 4 %, 5 ** ; ty : nombre d'octets du type (0 = 32), + 0x80 s'il est signé.
+int arith_op(int op, int ty, int l, int r, int selector) impure inline_ref {
+  int ok = true;
+  int v = 0;
+  int n = ty & 0x7f;
+  if (ty & 0x80) {
+    int a = to_signed(l);
+    int b = to_signed(r);
+    if (op == 0) {
+      v = a + b;
+    } elseif (op == 1) {
+      v = a - b;
+    } elseif (op == 2) {
+      var (p, nan) = qmul(a, b);
+      if (nan) {
+        ok = false;
+      } else {
+        v = p;
+      }
+    } elseif (op == 3) {
+      ;; division tronquée vers zéro (celle de la TVM arrondit vers le bas)
+      throw_if(ERR_DIVISION_BY_ZERO, b == 0);
+      v = abs(a) / abs(b);
+      if ((a < 0) != (b < 0)) {
+        v = - v;
+      }
+    } elseif (op == 4) {
+      throw_if(ERR_DIVISION_BY_ZERO, b == 0);
+      v = abs(a) % abs(b);
+      if (a < 0) {
+        v = - v;
+      }
+    } else {
+      ok = false;
+    }
+    if (ok) {
+      int lim = HALF;
+      if ((n != 0) & (n < 32)) {
+        lim = 1 << (n * 8 - 1);
+      }
+      ok = (v >= - lim) & (v < lim);
+      v = to_word(v);
+    }
+  } else {
+    if (op == 0) {
+      var (p, nan) = qadd(l, r);
+      if (nan) {
+        ok = false;
+      } else {
+        v = p;
+      }
+    } elseif (op == 1) {
+      v = l - r;
+      ok = v >= 0;
+    } elseif (op == 2) {
+      var (p, nan) = qmul(l, r);
+      if (nan) {
+        ok = false;
+      } else {
+        v = p;
+      }
+    } elseif (op == 3) {
+      throw_if(ERR_DIVISION_BY_ZERO, r == 0);
+      v = l / r;
+    } elseif (op == 4) {
+      throw_if(ERR_DIVISION_BY_ZERO, r == 0);
+      v = l % r;
+    } else {
+      int base = l;
+      int e = r;
+      v = 1;
+      while (ok & (e != 0)) {
+        if (e & 1) {
+          var (p, nan) = qmul(v, base);
+          if (nan) {
+            ok = false;
+          } else {
+            v = p;
+          }
+        }
+        e = e >> 1;
+        if (ok & (e != 0)) {
+          var (p, nan) = qmul(base, base);
+          if (nan) {
+            ok = false;
+          } else {
+            base = p;
+          }
+        }
+      }
+    }
+    if (ok & (n != 0) & (n < 32)) {
+      ok = (v >> (n * 8)) == 0;
+    }
+  }
+  ifnot (ok) {
+    fail_with(selector);
+  }
+  return v;
+}
+
+;; Comparaison. op : 0 ==, 1 !=, 2 <, 3 <=, 4 >, 5 >=. Sans branchement : `l <=> r` vaut -1, 0 ou 1, et
+;; la table ci-dessous donne, sur 3 bits par opérateur, la réponse pour chacun de ces trois cas.
+int cmp_words(int op, int signed, int l, int r) inline {
+  if (signed) {
+    l = to_signed(l);
+    r = to_signed(r);
+  }
+  return (214634 >> (3 * op + (l <=> r) + 1)) & 1;
+}
+
+int bit_op(int op, int ty, int l, int r) inline_ref {
+  if (op == 0) {
+    return l & r;
+  }
+  if (op == 1) {
+    return l | r;
+  }
+  if (op == 2) {
+    return l ^ r;
+  }
+  if (op == 3) {
+    if (r >= 256) {
+      return 0;
+    }
+    return wrap_ty((l & (MASK >> r)) << r, ty);
+  }
+  if (ty & 0x80) {
+    return to_word(to_signed(l) >> min(r, 256));
+  }
+  if (r >= 256) {
+    return 0;
+  }
+  return l >> r;
+}
+
+;; ───────────────────────────── pile, listes, hachages
+
+;; Retire n mots de la pile ; les rend dans l'ordre où ils ont été empilés.
+(tuple, tuple) take_words(tuple stack, int n) inline_ref {
+  tuple out = null();
+  repeat (n) {
+    int v = stack~pop();
+    out = push(v, out);
+  }
+  return (stack, out);
+}
+
+;; Hachage de n mots mis bout à bout (3 mots par morceau : un morceau tient 127 octets).
+int hash_list(tuple lst, int n, int keccak) inline_ref {
+  tuple bs = empty_tuple();
+  builder b = begin_cell();
+  int c = 0;
+  repeat (n) {
+    int v = lst~pop();
+    b = b.store_uint(v, 256);
+    c += 1;
+    if (c == 3) {
+      bs = bs.btpush(b);
+      b = begin_cell();
+      c = 0;
+    }
+  }
+  if (c > 0) {
+    bs = bs.btpush(b);
+  }
+  if (keccak) {
+    return hash_keccak(bs);
+  }
+  return hash_sha(bs);
+}
+
+;; Chaîne de cellules de 3 mots au plus (événements).
+cell pack_words(tuple lst, int n) {
+  builder b = begin_cell();
+  int k = min(n, 3);
+  repeat (k) {
+    int v = lst~pop();
+    b = b.store_uint(v, 256);
+  }
+  if (n > k) {
+    b = b.store_ref(pack_words(lst, n - k));
+  }
+  return b.end_cell();
+}
+
+;; Variables d'un point d'entrée ou d'un sous-programme : les n arguments, puis des zéros.
+tuple mk_locals(tuple args, int n, int total) inline_ref {
+  tuple t = empty_tuple();
+  repeat (n) {
+    int v = args~pop();
+    t = t.itpush(v);
+  }
+  repeat (total - n) {
+    t = t.itpush(0);
+  }
+  return t;
+}
+
+;; Mots d'une chaîne de cellules, ajoutés à un tuple (255 éléments au plus : limite de la TVM).
+tuple read_words(cell c, tuple t) impure inline_ref {
+  while (~ null?(c)) {
+    slice s = c.begin_parse();
+    while (s.slice_bits() >= 256) {
+      throw_if(ERR_BAD_ARGUMENTS, tlen(t) >= 255);
+      int v = s~load_uint(256);
+      t = t.itpush(v);
+    }
+    if (s.slice_refs()) {
+      c = s.preload_ref();
+    } else {
+      c = null();
+    }
+  }
+  return t;
+}
+
+;; Signature à usage unique à base de hachage (Winternitz, w = 16, SHA-256) : voir src/wots.ts.
+int ots_ok(int key, int digest, int l) inline_ref {
+  int start = l >> 16;
+  if (((l & 0xffff) != 67) | (start + 67 > tlen(g_lists))) {
+    return 0;
+  }
+  tuple bs = empty_tuple();
+  builder b = begin_cell();
+  int c = 0;
+  int sum = 0;
+  int i = 0;
+  while (i < 67) {
+    int d = 0;
+    if (i < 64) {
+      d = (digest >> (252 - 4 * i)) & 15;
+      sum += 15 - d;
+    } elseif (i == 64) {
+      d = (sum >> 8) & 15;
+    } elseif (i == 65) {
+      d = (sum >> 4) & 15;
+    } else {
+      d = sum & 15;
+    }
+    int x = g_lists.iat(start + i);
+    while (d < 15) {
+      x = sha_b1(begin_cell().store_uint(x, 256).store_uint(i, 8).store_uint(d, 8));
+      d += 1;
+    }
+    b = b.store_uint(x, 256);
+    c += 1;
+    if (c == 3) {
+      bs = bs.btpush(b);
+      b = begin_cell();
+      c = 0;
+    }
+    i += 1;
+  }
+  if (c > 0) {
+    bs = bs.btpush(b);
+  }
+  return (hash_sha(bs) == key) & 1;
+}
+
+;; ───────────────────────────── textes
+;; Un texte tient dans un mot : jusqu'à 31 octets, ils sont à gauche et la longueur est dans le
+;; dernier octet. Au-delà (1 024 au plus), le mot est l'empreinte SHA-256 du contenu terminée par
+;; 0xFF, et les octets sont rangés une fois pour toutes dans g_texts (chaîne de cellules de 127 octets).
+
+global tuple w_done;   ;; morceaux pleins, le plus récent d'abord
+global builder w_cur;
+global int w_free;     ;; bits libres dans w_cur
+global int w_len;      ;; octets écrits
+
+() w_reset() impure inline {
+  w_done = null();
+  w_cur = begin_cell();
+  w_free = 1016;
+  w_len = 0;
+}
+
+;; Ajoute `bits` bits (un nombre entier d'octets, 256 au plus) au texte en cours d'écriture.
+() w_put(int v, int bits) impure inline_ref {
+  w_len += bits / 8;
+  while (bits > 0) {
+    if (w_free == 0) {
+      w_done = bcons(w_cur, w_done);
+      w_cur = begin_cell();
+      w_free = 1016;
+    }
+    int n = min(bits, w_free);
+    int rest = bits - n;
+    w_cur = w_cur.store_uint(v >> rest, n);
+    v = v & ((1 << rest) - 1);
+    bits = rest;
+    w_free -= n;
+  }
+}
+
+() w_put_snake(cell c) impure inline_ref {
+  while (~ null?(c)) {
+    slice s = c.begin_parse();
+    int bits = s.slice_bits();
+    throw_if(ERR_BAD_ARGUMENTS, bits & 7);
+    while (bits > 0) {
+      int k = min(bits, 256);
+      int v = s~load_uint(k);
+      w_put(v, k);
+      bits -= k;
+    }
+    throw_if(ERR_TEXT_TOO_LONG, w_len > 1024);
+    if (s.slice_refs()) {
+      c = s.preload_ref();
+    } else {
+      c = null();
+    }
+  }
+}
+
+;; Ajoute les octets du texte désigné par le mot w.
+() w_put_text(int w) impure inline_ref {
+  int last = w & 0xff;
+  if (last != 0xff) {
+    int n = min(last, 31);
+    if (n > 0) {
+      w_put(w >> (8 * (32 - n)), 8 * n);
+    }
+    return ();
+  }
+  (slice v, int ok) = g_texts.udict_get?(256, w);
+  throw_unless(ERR_BAD_ARGUMENTS, ok);
+  v~load_uint(16);
+  w_put_snake(v~load_ref());
+}
+
+;; Termine le texte en cours : rend son mot, et range ses octets s'il est long.
+int w_finish() impure inline_ref {
+  int n = w_len;
+  if (n == 0) {
+    return 0;
+  }
+  if (n <= 31) {
+    int v = w_cur.end_cell().begin_parse().preload_uint(n * 8);
+    return (v << (8 * (32 - n))) | n;
+  }
+  throw_if(ERR_TEXT_TOO_LONG, n > 1024);
+  ;; empreinte : les morceaux dans l'ordre (le premier au fond de la pile de HASHEXT)
+  tuple order = bcons(w_cur, null());
+  tuple rest = w_done;
+  while (~ null?(rest)) {
+    builder b = rest~bpop();
+    order = bcons(b, order);
+  }
+  tuple bs = empty_tuple();
+  while (~ null?(order)) {
+    builder b = order~bpop();
+    bs = bs.btpush(b);
+  }
+  int w = hash_sha(bs) | 0xff;
+  (_, int known) = g_texts.udict_get?(256, w);
+  ifnot (known) {
+    cell snake = w_cur.end_cell();
+    rest = w_done;
+    while (~ null?(rest)) {
+      builder b = rest~bpop();
+      snake = b.store_ref(snake).end_cell();
+    }
+    g_texts = g_texts.udict_set_builder(256, w, begin_cell().store_uint(n, 16).store_ref(snake));
+  }
+  return w;
+}
+
+int text_len(int w) inline_ref {
+  int last = w & 0xff;
+  if (last != 0xff) {
+    return min(last, 31);
+  }
+  (slice v, int ok) = g_texts.udict_get?(256, w);
+  if (ok) {
+    return v.preload_uint(16);
+  }
+  return 0;
+}
+
+;; Écriture décimale d'un entier non signé.
+int decimal_text(int v) impure inline_ref {
+  w_reset();
+  int p = 1;
+  while (v / p >= 10) {
+    p *= 10;
+  }
+  while (p > 0) {
+    int d = v / p;
+    w_put(48 + d, 8);
+    v -= d * p;
+    p /= 10;
+  }
+  return w_finish();
+}
+
+;; ───────────────────────────── messages sortants
+
+;; Message interne sans rebond vers le compte `to` (chaîne de travail 0), corps à ajouter ensuite.
+builder msg_to(int to, int amount) inline {
+  return begin_cell().store_uint(0x10, 6).store_uint(0x400, 11).store_uint(to, 256).store_coins(amount).store_uint(0, 107);
+}
+
+;; Événement : message sortant externe (journal). Corps : marque, sujet, programme, nombre de mots, ^mots.
+() emit_event(int id, int topic, tuple words, int n) impure inline_ref {
+  builder body = begin_cell().store_uint(EVENT_TAG, 32).store_uint(topic, 256).store_uint(id, 32).store_uint(n, 8);
+  if (n > 0) {
+    body = body.store_ref(pack_words(words, n));
+  }
+  send_raw_message(begin_cell().store_uint(0x30, 6).store_uint(0, 96).store_uint(1, 2).store_ref(body.end_cell()).end_cell(), 0);
+}
+
+;; Paie `to` en monnaie native : un programme est crédité dans les comptes de l'hôte, un compte
+;; reçoit un vrai message. L'envoi est asynchrone : son échec éventuel n'est pas vu d'ici.
+() pay_native(int id, int to, int amount) impure inline_ref {
+  int have = native_of(id);
+  throw_if(ERR_INSUFFICIENT_BALANCE, have < amount);
+  native_set(id, have - amount);
+  (slice p, int ok) = g_program_of.udict_get?(256, to);
+  if (ok) {
+    int pid = p.preload_uint(32);
+    native_set(pid, native_of(pid) + amount);
+    return ();
+  }
+  if (amount > 0) {
+    ;; mode 1 : les frais d'envoi sont pris à part, le destinataire reçoit le montant entier
+    send_raw_message(msg_to(to, amount).end_cell(), 1);
+    g_paid += amount;
+  }
+}
+
+;; ───────────────────────────── interpréteur
+
+() run_frame(int pc, tuple locals) impure;
+
+;; Appel d'un autre programme du même hôte : même transaction, même atomicité.
+int call_program(int target, int entry, int n, tuple args) impure {
+  (slice p, int ok) = g_program_of.udict_get?(256, target);
+  throw_unless(ERR_UNKNOWN_PROGRAM, ok);
+  ;; contexte de l'appelant, repris au retour
+  cell code0 = g_code;
+  int id0 = g_id;
+  int self0 = g_self;
+  int caller0 = g_caller;
+  int attached0 = g_attached;
+  g_id = p.preload_uint(32);
+  g_caller = g_self;
+  g_self = target;
+  g_attached = 0;
+  g_depth += 1;
+  set_code(g_id);
+  throw_if(ERR_UNKNOWN_ENTRY, entry >= code_at(3, 1));
+  ;; ligne d'en-tête : adresse (2 octets), paramètres, variables, drapeaux
+  int hw = code_at(4 + entry * 6, 5);
+  throw_if(ERR_NOT_PORTED, hw & 2);
+  throw_unless(ERR_BAD_ARGUMENTS, ((hw >> 16) & 0xff) == n);
+  run_frame(hw >> 24, mk_locals(args, n, (hw >> 8) & 0xff));
+  g_code = code0;
+  g_ci = -1;
+  g_id = id0;
+  g_self = self0;
+  g_caller = caller0;
+  g_attached = attached0;
+  g_depth -= 1;
+  return g_result;
+}
+
+;; Exécute le programme en cours (g_code, g_id, g_self, g_caller, g_attached, g_depth) à partir
+;; de pc ; le mot renvoyé est laissé dans g_result.
+() run_frame(int pc, tuple locals) impure {
+  ;; `code` : la tranche en cours, positionnée sur la prochaine instruction ; `end` : l'adresse où elle finit
+  (slice code, int end) = seek(pc);
+  tuple stack = null();
+  ;; sous-programmes en cours : adresse de retour et variables mises de côté
+  tuple rets = null();
+  int csp = 0;
+  int running = true;
+  while (running) {
+    if (code.slice_bits() < 320) {
+      ;; fin de tranche : une instruction (40 octets au plus) pourrait ne pas y tenir entière
+      int at = end - code.slice_bits() / 8;
+      if (at / STRIDE != g_ci) {
+        (code, end) = seek(at);
+      }
+    }
+    int op = code~load_uint(8);
+    int grp = op >> 4;
+    if (grp == 1) {
+      if (op == 0x10) {
+        stack = push(locals.iat(code~load_uint(8)), stack);
+      } elseif (op == 0x11) {
+        int v = stack~pop();
+        locals = locals.iset(v, code~load_uint(8));
+      } elseif (op == 0x12) {
+        stack = push(g_caller, stack);
+      } elseif (op == 0x13) {
+        stack = push(g_self, stack);
+      } elseif (op == 0x14) {
+        stack = push(now(), stack);
+      } elseif (op == 0x15) {
+        stack = push(g_attached, stack);
+      } elseif (op == 0x16) {
+        stack~pop();
+      } elseif (op == 0x17) {
+        ;; cette adresse a-t-elle autorisé l'appel ? l'appelant, ou un cosignataire (jamais pour un programme appelé)
+        int who = stack~pop();
+        int yes = who == g_caller;
+        if (g_depth == 0) {
+          tuple cs = g_cosigners;
+          while ((~ yes) & (~ null?(cs))) {
+            int c = cs~pop();
+            yes = who == c;
+          }
+        }
+        stack = push(yes & 1, stack);
+      } elseif (op == 0x18) {
+        ;; sous-programme : adresse (2 octets), nombre d'arguments, nombre de variables
+        throw_if(ERR_CALL_TOO_DEEP, csp >= 16);
+        int w = code~load_uint(32);
+        int n = (w >> 8) & 0xff;
+        (stack, tuple args) = take_words(stack, n);
+        rets = tcons(locals, rets);
+        rets = push(end - code.slice_bits() / 8, rets);
+        csp += 1;
+        locals = mk_locals(args, n, w & 0xff);
+        (code, end) = seek(w >> 16);
+      } elseif (op == 0x19) {
+        int n = code~load_uint(8);
+        (stack, tuple words) = take_words(stack, n);
+        stack = push(hash_list(words, n, false), stack);
+      } elseif (op == 0x1a) {
+        int sig = stack~pop();
+        int digest = stack~pop();
+        int key = stack~pop();
+        stack = push(ots_ok(key, digest, sig), stack);
+      } else {
+        throw(ERR_BAD_PROGRAM);
+      }
+    } elseif (grp == 0) {
+      if (op == 0x02) {
+        stack = push(code~load_uint(8), stack);
+      } elseif (op == 0x01) {
+        stack = push(code~load_uint(256), stack);
+      } else {
+        throw(ERR_BAD_PROGRAM);
+      }
+    } elseif (grp == 3) {
+      if (op == 0x30) {
+        int w = code~load_uint(48);
+        int r = stack~pop();
+        int l = stack~pop();
+        stack = push(arith_op(w >> 40, (w >> 32) & 0xff, l, r, w & 0xffffffff), stack);
+      } elseif (op == 0x31) {
+        int w = code~load_uint(16);
+        int r = stack~pop();
+        int l = stack~pop();
+        stack = push(cmp_words(w >> 8, w & 0xff, l, r), stack);
+      } elseif (op == 0x32) {
+        int v = stack~pop();
+        stack = push((v == 0) & 1, stack);
+      } elseif (op == 0x33) {
+        int w = code~load_uint(16);
+        int r = stack~pop();
+        int l = stack~pop();
+        stack = push(bit_op(w >> 8, w & 0xff, l, r), stack);
+      } elseif (op == 0x34) {
+        int v = stack~pop();
+        stack = push(wrap_ty(MASK - v, code~load_uint(8)), stack);
+      } elseif (op == 0x35) {
+        int v = stack~pop();
+        stack = push(wrap_ty(v, code~load_uint(8)), stack);
+      } elseif (op == 0x36) {
+        int w = code~load_uint(16);
+        int r = stack~pop();
+        int l = stack~pop();
+        int less = cmp_words(2, w & 0xff, l, r);
+        if (((w >> 8) == 0) == (less != 0)) {
+          stack = push(l, stack);
+        } else {
+          stack = push(r, stack);
+        }
+      } elseif (op == 0x37) {
+        ;; adresse : 256 bits sur TON, rien à masquer
+      } else {
+        throw(ERR_BAD_PROGRAM);
+      }
+    } elseif (grp == 4) {
+      if (op == 0x41) {
+        int v = stack~pop();
+        int to = code~load_uint(16);
+        if (v == 0) {
+          (code, end) = seek(to);
+        }
+      } elseif (op == 0x42) {
+        int v = stack~pop();
+        int to = code~load_uint(16);
+        if (v != 0) {
+          (code, end) = seek(to);
+        }
+      } elseif (op == 0x40) {
+        (code, end) = seek(code.preload_uint(16));
+      } elseif (op == 0x43) {
+        fail_with(code.preload_uint(32));
+      } elseif (op == 0x44) {
+        int topic = code~load_uint(256);
+        int n = code~load_uint(8);
+        (stack, tuple words) = take_words(stack, n);
+        emit_event(g_id, topic, words, n);
+      } elseif ((op == 0x45) | (op == 0x46)) {
+        int v = 0;
+        if (op == 0x46) {
+          v = stack~pop();
+        }
+        if (csp == 0) {
+          g_result = v;
+          running = false;
+        } else {
+          ;; fin d'un sous-programme : on reprend chez l'appelant, avec ses variables
+          csp -= 1;
+          int to = rets~pop();
+          locals = rets~tpop();
+          (code, end) = seek(to);
+          stack = push(v, stack);
+        }
+      } else {
+        throw(ERR_BAD_PROGRAM);
+      }
+    } elseif (grp == 2) {
+      if (op == 0x20) {
+        int key = stack~pop();
+        stack = push(slot_of(g_id, code~load_uint(8), 1, key), stack);
+      } elseif (op == 0x21) {
+        stack = push(slot_of(g_id, code~load_uint(8), 0, 0), stack);
+      } elseif (op == 0x22) {
+        int s = stack~pop();
+        stack = push(addw(s, code~load_uint(8)), stack);
+      } elseif (op == 0x23) {
+        int s = stack~pop();
+        stack = push(sload(cell_of(g_id, s)), stack);
+      } elseif (op == 0x24) {
+        int s = stack~pop();
+        int v = stack~pop();
+        sstore(cell_of(g_id, s), v);
+      } elseif (op == 0x25) {
+        int s = stack~pop();
+        throw_if(ERR_RECORD_MISSING, sload(cell_of(g_id, s)) == 0);
+        stack = push(s, stack);
+      } elseif (op == 0x26) {
+        int s = stack~pop();
+        int selector = code~load_uint(32);
+        if (sload(cell_of(g_id, s)) != 0) {
+          fail_with(selector);
+        }
+        sstore(cell_of(g_id, s), 1);
+      } elseif (op == 0x27) {
+        int s = stack~pop();
+        int n = code~load_uint(8);
+        int i = 0;
+        while (i <= n) {
+          sstore(cell_of(g_id, addw(s, i)), 0);
+          i += 1;
+        }
+      } else {
+        throw(ERR_BAD_PROGRAM);
+      }
+    } elseif (grp == 7) {
+      if (op == 0x76) {
+        int i = stack~pop();
+        int l = stack~pop();
+        throw_if(ERR_INDEX_OUT_OF_BOUNDS, i >= (l & 0xffff));
+        int at = (l >> 16) + i;
+        throw_if(ERR_INDEX_OUT_OF_BOUNDS, at >= tlen(g_lists));
+        stack = push(g_lists.iat(at), stack);
+      } elseif (op == 0x75) {
+        int l = stack~pop();
+        stack = push(l & 0xffff, stack);
+      } elseif (op == 0x70) {
+        ;; appel d'un autre programme. Code : entrée, nombre d'arguments. Pile : adresse visée, arguments.
+        int w = code~load_uint(16);
+        throw_if(ERR_CALL_TOO_DEEP, g_depth >= 8);
+        int n = w & 0xff;
+        (stack, tuple args) = take_words(stack, n);
+        int target = stack~pop();
+        int r = call_program(target, w >> 8, n, args);
+        stack = push(r, stack);
+      } elseif (op == 0x71) {
+        ;; texte littéral : longueur (2 octets), octets
+        int len = code~load_uint(16);
+        int at = end - code.slice_bits() / 8;
+        w_reset();
+        while (len > 0) {
+          int k = min(len, 32);
+          w_put(code_at(at, k), k * 8);
+          at += k;
+          len -= k;
+        }
+        (code, end) = seek(at);
+        stack = push(w_finish(), stack);
+      } elseif (op == 0x72) {
+        int right = stack~pop();
+        int left = stack~pop();
+        w_reset();
+        w_put_text(left);
+        w_put_text(right);
+        stack = push(w_finish(), stack);
+      } elseif (op == 0x73) {
+        int v = stack~pop();
+        stack = push(decimal_text(v), stack);
+      } elseif (op == 0x74) {
+        int w = stack~pop();
+        stack = push(text_len(w), stack);
+      } else {
+        throw(ERR_BAD_PROGRAM);
+      }
+    } elseif (grp == 6) {
+      if (op == 0x60) {
+        ;; pile : from, to, amount
+        int amount = stack~pop();
+        int to = stack~pop();
+        int from = stack~pop();
+        if ((from == g_caller) & (from != g_self)) {
+          ;; l'appelant ne paie en natif que par le montant joint, déjà crédité au programme
+          throw_unless(ERR_INCORRECT_NATIVE_AMOUNT, g_attached == amount);
+          if (to != g_self) {
+            pay_native(g_id, to, amount);
+          }
+        } elseif (from != g_self) {
+          throw(ERR_MISSING_AUTHORIZATION);
+        } elseif (to != g_self) {
+          pay_native(g_id, to, amount);
+        }
+      } elseif (op == 0x65) {
+        stack = push(native_of(g_id), stack);
+      } else {
+        ;; 0x61, 0x66, 0x67, 0x68 : jetons, non portés sur TON
+        throw(ERR_NOT_PORTED);
+      }
+    } elseif (op == 0x50) {
+      ;; clé dérivée : keccak-256 de n mots, comme sur l'EVM
+      int n = code~load_uint(8);
+      (stack, tuple words) = take_words(stack, n);
+      stack = push(hash_list(words, n, true), stack);
+    } else {
+      throw(ERR_BAD_PROGRAM);
+    }
+  }
+}
+
+;; ───────────────────────────── messages entrants
+
+int approval_key(int call_hash, int caller, int signer) inline {
+  return sha_b1(begin_cell().store_uint(call_hash, 256).store_uint(caller, 256).store_uint(signer, 256));
+}
+
+;; Appel d'un point d'entrée. Corps (après op et query_id) :
+;;   ^appel : programme (32 bits), entrée (8), montant joint (Grams), arguments?, listes?, textes?
+;;   cosignataires? : chaîne de cellules de 3 adresses au plus
+;; arguments : chaîne de cellules de 3 mots, un mot par paramètre ; pour un paramètre liste, le mot
+;;   vaut (début << 16) | longueur dans `listes` (tous les éléments, bout à bout, 3 mots par cellule) ;
+;; textes (plus de 31 octets) : rang du paramètre (8 bits), ^octets, puis le texte suivant en référence.
+() do_call(int from, int msg_value, int query, slice body) impure inline_ref {
+  cell call = body~load_ref();
+  cell cos = body~load_maybe_ref();
+  slice cs = call.begin_parse();
+  int id = cs~load_uint(32);
+  int entry = cs~load_uint(8);
+  int attached = cs~load_coins();
+  cell args = cs~load_maybe_ref();
+  cell lists = cs~load_maybe_ref();
+  cell texts = cs~load_maybe_ref();
+
+  throw_if(ERR_FEE_REQUIRED, msg_value < attached + g_fee + g_min_gas);
+  set_code(id);
+  throw_if(ERR_UNKNOWN_ENTRY, entry >= code_at(3, 1));
+  int hw = code_at(4 + entry * 6, 5);
+  int flags = hw & 0xff;
+  throw_if(ERR_NOT_PORTED, flags & 2);
+  if (attached != 0) {
+    throw_unless(ERR_NOT_PAYABLE, flags & 1);
+    native_set(id, native_of(id) + attached);
+  }
+  g_fees_accrued += g_fee;
+
+  int n_params = (hw >> 16) & 0xff;
+  tuple locals = read_words(args, empty_tuple());
+  throw_unless(ERR_BAD_ARGUMENTS, tlen(locals) == n_params);
+  g_lists = read_words(lists, empty_tuple());
+  while (~ null?(texts)) {
+    slice ts = texts.begin_parse();
+    int ix = ts~load_uint(8);
+    throw_if(ERR_BAD_ARGUMENTS, ix >= n_params);
+    w_reset();
+    w_put_snake(ts~load_ref());
+    locals = locals.iset(w_finish(), ix);
+    texts = ts~load_maybe_ref();
+  }
+  repeat (((hw >> 8) & 0xff) - n_params) {
+    locals = locals.itpush(0);
+  }
+
+  ;; accords des cosignataires : donnés pour cet appel précis (empreinte de ^appel) par cet appelant,
+  ;; et consommés par lui (si l'appel échoue, rien n'est écrit : l'accord reste valable)
+  if (~ null?(cos)) {
+    int call_hash = cell_hash(call);
+    tuple signers = read_words(cos, empty_tuple());
+    int i = 0;
+    while (i < tlen(signers)) {
+      int signer = signers.iat(i);
+      int k = approval_key(call_hash, from, signer);
+      (g_approvals, int found) = g_approvals.udict_delete?(256, k);
+      throw_unless(ERR_BAD_SIGNATURE, found);
+      g_cosigners = push(signer, g_cosigners);
+      i += 1;
+    }
+  }
+
+  g_id = id;
+  g_self = program_addr(id);
+  g_caller = from;
+  g_attached = attached;
+  g_depth = 0;
+  run_frame(hw >> 24, locals);
+  int result = g_result;
+  save_state();
+
+  ;; le contrat garde le montant joint et la commission, moins ce qu'il a payé ; le reste de la
+  ;; valeur du message (la provision de gaz non consommée) repart avec la réponse
+  int delta = attached + g_fee - g_paid;
+  if (delta >= 0) {
+    raw_reserve(delta, 4);
+  } else {
+    raw_reserve(- delta, 12);
+  }
+  send_raw_message(msg_to(from, 0).store_uint(OP_RESULT, 32).store_uint(query, 64).store_uint((flags >> 2) & 1, 8).store_uint(result, 256).end_cell(), 128);
+}
+
+() recv_internal(int my_balance, int msg_value, cell in_msg_full, slice in_msg_body) impure {
+  slice cs = in_msg_full.begin_parse();
+  int flags = cs~load_uint(4);
+  if (flags & 1) {
+    ;; message revenu (un paiement refusé par son destinataire) : la somme reste à l'hôte
+    return ();
+  }
+  slice sender = cs~load_msg_addr();
+  if (in_msg_body.slice_bits() < 96) {
+    ;; simple versement : fonds de roulement de l'hôte (loyer de stockage, frais d'envoi)
+    return ();
+  }
+  (int wc, int from) = parse_std_addr(sender);
+  throw_unless(ERR_UNKNOWN_ADDRESS, wc == 0);
+  (_, g_me) = parse_std_addr(my_address());
+  load_state();
+  int op = in_msg_body~load_uint(32);
+  int query = in_msg_body~load_uint(64);
+
+  if (op == OP_CALL) {
+    do_call(from, msg_value, query, in_msg_body);
+    return ();
+  }
+  if (op == OP_DEPLOY) {
+    ;; dépôt d'un programme : longueur (16 bits), dictionnaire rang i (16 bits) → octets 80 i à 80 i + 120.
+    ;; Il est immuable. Seul l'en-tête est vérifié : un dictionnaire mal formé ne nuit qu'à ce programme.
+    int len = in_msg_body~load_uint(16);
+    g_code = in_msg_body~load_dict();
+    g_ci = -1;
+    throw_if(ERR_BAD_PROGRAM, len < 4);
+    int hdr = code_at(0, 4);
+    throw_unless(ERR_BAD_PROGRAM, (hdr >> 8) == 0x505631);
+    throw_if(ERR_BAD_PROGRAM, 4 + (hdr & 0xff) * 6 > len);
+    g_count += 1;
+    int addr = program_addr(g_count);
+    g_programs = g_programs.udict_set_builder(32, g_count, begin_cell().store_uint(len, 16).store_dict(g_code));
+    g_program_of = g_program_of.udict_set_builder(256, addr, begin_cell().store_uint(g_count, 32));
+    save_state();
+    send_raw_message(msg_to(from, 0).store_uint(OP_DEPLOYED, 32).store_uint(query, 64).store_uint(g_count, 32).store_uint(addr, 256).end_cell(), 64);
+    return ();
+  }
+  if (op == OP_APPROVE) {
+    ;; accord d'un cosignataire : empreinte de l'appel (cellule ^appel), appelant attendu
+    int call_hash = in_msg_body~load_uint(256);
+    int caller = in_msg_body~load_uint(256);
+    g_approvals = g_approvals.udict_set_builder(256, approval_key(call_hash, caller, from), begin_cell());
+    save_state();
+    send_raw_message(msg_to(from, 0).store_uint(OP_APPROVED, 32).store_uint(query, 64).end_cell(), 64);
+    return ();
+  }
+  if (op == OP_WITHDRAW_FEES) {
+    throw_unless(ERR_NOT_OWNER, from == g_owner);
+    int amount = g_fees_accrued;
+    g_fees_accrued = 0;
+    save_state();
+    send_raw_message(msg_to(from, amount).store_uint(OP_WITHDRAW_FEES, 32).store_uint(query, 64).end_cell(), 64);
+    return ();
+  }
+  if (op == OP_SET_FEE) {
+    throw_unless(ERR_NOT_OWNER, from == g_owner);
+    int fee = in_msg_body~load_coins();
+    throw_if(ERR_FEE_TOO_HIGH, fee > MAX_FEE);
+    g_fee = fee;
+    save_state();
+    return ();
+  }
+  throw(0xffff);
+}
+
+;; ───────────────────────────── lectures (hors transaction, gratuites)
+
+;; Lecture brute de l'état d'un programme.
+int peek_word(int id, int state, int keyed, int key, int offset) method_id {
+  load_state();
+  int logical = addw(slot_of(id, state, keyed, key), offset);
+  if (id == 0) {
+    return sload(logical);
+  }
+  return sload(cell_of(id, logical));
+}
+
+int native_balance(int id) method_id {
+  load_state();
+  return native_of(id);
+}
+
+int program_address(int id) method_id {
+  (_, g_me) = parse_std_addr(my_address());
+  return program_addr(id);
+}
+
+int program_count() method_id {
+  load_state();
+  return g_count;
+}
+
+int host_fee() method_id {
+  load_state();
+  return g_fee;
+}
+
+int fees_accrued() method_id {
+  load_state();
+  return g_fees_accrued;
+}
+
+;; Octets d'un texte long : longueur, chaîne de cellules (longueur 0 et cellule nulle s'il est inconnu).
+(int, cell) text_bytes(int handle) method_id {
+  load_state();
+  (slice v, int ok) = g_texts.udict_get?(256, handle);
+  ifnot (ok) {
+    return (0, null());
+  }
+  int n = v~load_uint(16);
+  return (n, v~load_ref());
+}

@@ -1,0 +1,13 @@
+{
+  "name": "uvm-assemblage-meteor",
+  "private": true,
+  "type": "module",
+  "description": "Le SDK officiel de Meteor (NEAR), assembl\u00e9 en un module : npm run assembler",
+  "dependencies": {
+    "@meteorwallet/sdk": "3.24.1",
+    "esbuild": "0.28.2"
+  },
+  "scripts": {
+    "assembler": "esbuild entree.mjs --bundle --format=esm --platform=browser --target=es2022 --minify --legal-comments=eof --define:global=globalThis --alias:util=./util-navigateur.cjs --outfile=../../meteor-near.mjs"
+  }
+}

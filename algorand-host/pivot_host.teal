@@ -1,0 +1,1101 @@
+#pragma version 13
+// PivotHost — interpréteur du format pivot pour Algorand (AVM), écrit directement en TEAL.
+//
+// Exécute les MÊMES programmes que les autres interpréteurs (compilés par src/bytecode.ts), avec
+// les règles de near-host/src/pivot_host.rs dont ce fichier est le portage : chaque programme a son
+// espace de stockage et sa comptabilité, ne dépense que ce qu'il détient, et ne peut prélever des
+// jetons que chez l'appelant. Commission fixe par appel pour l'exploitant.
+//
+// Ce qui est propre à Algorand :
+// - une adresse est une clé de 32 octets : elle EST le mot de la machine. L'adresse d'un programme
+//   est : 24 premiers octets de l'adresse de l'application ‖ numéro du programme sur 8 octets ;
+// - l'état est dans des boîtes : « s » ‖ programme(4) ‖ emplacement(32) → un mot. Tout accès décidé
+//   par un programme (0x23 à 0x27) passe par ce nom, préfixé par SON numéro : la comptabilité de
+//   l'hôte (« n », « k », « u », « p », « t », et l'état global) est hors d'atteinte ;
+// - la pile de la machine pivot est la pile de l'AVM. Un programme appelé (0x70) est séparé de la
+//   pile de son appelant par une sentinelle de type entier : toute instruction pivot qui dépile
+//   passe la valeur à une opération AVM réservée aux octets, donc échoue sur la sentinelle ;
+// - un appel est un groupe atomique : [paiement appelant → application (commission + montant joint)]
+//   [appel « i »] puis, au besoin, des appels « x » (suite des arguments, références de boîtes,
+//   budget) et un appel « c » par cosignataire. Une erreur fait échouer le groupe entier ;
+// - une erreur pivot arrête l'exécution par une extraction hors bornes dont le message d'algod
+//   porte le sélecteur : « extraction start <2^32 + sélecteur> is beyond length: 0 » ;
+// - le budget (700 par appel d'application du groupe) est relevé par des appels internes
+//   (création-suppression d'une application vide), dont l'appelant fixe le nombre ;
+// - monnaie native en microalgos (uint64) ; un paiement sortant est une transaction interne,
+//   immédiate. À la fin de chaque appel : solde − solde minimal ≥ ce que l'hôte doit (programmes
+//   et commissions). Le solde minimal des boîtes créées est donc à la charge de l'appel qui les crée ;
+// - jetons (ASA) : l'appelant dépose chez l'hôte (transfert + appel « d ») dans une bourse à son
+//   nom ; un programme ne prélève que dans la bourse de son appelant ; « w » rend le reste ;
+// - événements et valeur renvoyée : journaux de la transaction (32 au plus, 1 024 octets en tout) ;
+// - hachages (emplacements, clés dérivées, textes, 0x19) : SHA-256 ;
+// - l'heure est celle du dernier bloc, moins l'origine fixée à la création (0 sur un vrai réseau).
+//
+// NON AUDITÉ. Ne pas y déposer de valeur réelle.
+
+// cases de travail
+#define PC 0
+#define CB 1
+#define ID 2
+#define LOC 3
+#define ATT 4
+#define CALLER 5
+#define THIS 6
+#define DEPTH 7
+#define LISTS 8
+#define CD 9
+#define W 10
+#define T0 11
+#define T1 12
+#define T2 13
+#define T3 14
+#define T4 15
+#define T5 16
+#define T6 17
+#define T7 18
+#define T8 19
+#define T9 20
+#define T10 21
+#define T11 22
+#define T12 23
+#define T13 24
+#define T14 25
+#define T15 26
+#define TAG 27
+// mot sur 32 octets (échoue sur un entier AVM : c'est ce qui protège la sentinelle)
+#define P32 int 32; bzero; b|
+// 32 octets bas d'une valeur d'au plus 33 octets
+#define LOW32 int 33; bzero; b|; extract 1 32
+#define W1 load W; int 1; getbyte
+#define W2 load W; int 2; getbyte
+#define TWO256 byte 0x010000000000000000000000000000000000000000000000000000000000000000
+#define TOP byte 0x8000000000000000000000000000000000000000000000000000000000000000
+#define EMPTY byte 0x
+
+txn OnCompletion
+!
+assert
+txn ApplicationID
+bnz existing
+// création : [0] = commission par appel, [1] = origine de l'heure
+byte "o"; txn Sender; app_global_put
+byte "f"; txna ApplicationArgs 0; btoi; dup; int 1000000; >; bnz e_feehigh; app_global_put
+byte "e"; txna ApplicationArgs 1; btoi; app_global_put
+int 1
+return
+
+existing:
+byte "i"; byte "x"; byte "c"; byte "p"; byte "d"; byte "w"; byte "a"; byte "f"; byte "t"
+txna ApplicationArgs 0
+match m_invoke m_ok m_ok m_deploy m_deposit m_withdraw m_optin m_setfee m_takefees
+err
+
+m_ok:
+int 1
+return
+
+// ───────────────────────────── erreurs (sélecteurs de src/bytecode.ts)
+e_notported: int 0x664c6fdd; b fail // NotPorted
+e_notpayable: int 0x1574f9f3; b fail // NotPayable
+e_recmissing: int 0x17d4863c; b fail // RecordMissing
+e_div0: int 0x23d359a3; b fail // DivisionByZero
+e_incorrect: int 0x5bf94aa4; b fail // IncorrectNativeAmount
+e_missauth: int 0x8deff50f; b fail // MissingAuthorization
+e_insufficient: int 0xf4d678b8; b fail // InsufficientBalance
+e_badprog: int 0x763c9dd0; b fail // BadProgram
+e_unkprog: int 0x821a62f5; b fail // UnknownProgram
+e_unkentry: int 0x363e9abc; b fail // UnknownEntry
+e_badargs: int 0x1739bb9a; b fail // BadArguments
+e_feereq: int 0x6604042a; b fail // FeeRequired
+e_feehigh: int 0xcd4e6167; b fail // FeeTooHigh
+e_notowner: int 0x30cd7471; b fail // NotOwner
+e_unkaddr: int 0x27f5ce6b; b fail // UnknownAddress
+e_deep: int 0xfee74968; b fail // CallTooDeep
+e_toolong: int 0xd88051b5; b fail // TextTooLong
+e_oob: int 0x4e23d035; b fail // IndexOutOfBounds
+// sélecteur placé dans le programme, 3 octets après l'instruction (0x30) ou 1 octet après (0x26, 0x43)
+e_w3: load W; int 3; extract_uint32; b fail
+e_w1: load W; int 1; extract_uint32
+fail:
+int 4294967296
++
+EMPTY
+swap
+int 1
+extract3
+err
+
+// ───────────────────────────── exploitant, jetons, dépôt d'un programme
+
+owner:
+txn Sender; byte "o"; app_global_get; ==; bz e_notowner
+retsub
+
+// ce que l'hôte détient au-delà de son solde minimal et de ce qu'il doit ; échoue s'il est à découvert
+surplus:
+global CurrentApplicationAddress; dup; balance; swap; min_balance; -
+byte "d"; app_global_get; -
+retsub
+
+m_setfee:
+callsub owner
+byte "f"; txna ApplicationArgs 1; btoi; dup; int 1000000; >; bnz e_feehigh; app_global_put
+b m_end
+
+// verse à l'exploitant les commissions perçues
+m_takefees:
+callsub owner
+byte "a"; app_global_get; store T0
+byte "a"; int 0; app_global_put
+byte "d"; dup; app_global_get; load T0; -; app_global_put
+itxn_begin
+int pay; itxn_field TypeEnum
+txn Sender; itxn_field Receiver
+load T0; itxn_field Amount
+int 0; itxn_field Fee
+itxn_submit
+b m_end
+
+// l'hôte s'inscrit auprès d'un jeton ([1] = jeton) ; le solde minimal ajouté est à la charge de l'appel
+m_optin:
+itxn_begin
+int axfer; itxn_field TypeEnum
+txna ApplicationArgs 1; btoi; itxn_field XferAsset
+global CurrentApplicationAddress; itxn_field AssetReceiver
+int 0; itxn_field Fee
+itxn_submit
+b m_end
+
+// dépôt de jetons : la transaction précédente du groupe est le transfert, de l'appelant vers l'hôte
+m_deposit:
+txn GroupIndex; int 1; -
+dup; gtxns TypeEnum; int axfer; ==; assert
+dup; gtxns Sender; txn Sender; ==; assert
+dup; gtxns AssetReceiver; global CurrentApplicationAddress; ==; assert
+dup; gtxns XferAsset; itob; byte "u"; swap; concat; txn Sender; concat
+dup; callsub getu
+uncover 2; gtxns AssetAmount; +
+callsub setu
+b m_end
+
+// rend à l'appelant toute sa bourse d'un jeton ([1] = jeton, 8 octets)
+m_withdraw:
+txna ApplicationArgs 1; len; int 8; ==; assert
+byte "u"; txna ApplicationArgs 1; concat; txn Sender; concat
+dup; callsub getu; store T0
+box_del; pop
+load T0; bz m_end
+itxn_begin
+int axfer; itxn_field TypeEnum
+txna ApplicationArgs 1; btoi; itxn_field XferAsset
+txn Sender; itxn_field AssetReceiver
+load T0; itxn_field AssetAmount
+int 0; itxn_field Fee
+itxn_submit
+b m_end
+
+// dépôt d'un programme (immuable) : [1] = taille ; le code est l'argument 1 des transactions « x » qui suivent
+m_deploy:
+byte "n"; dup; app_global_get; int 1; +; dup; store T0; app_global_put
+load T0; itob; extract 4 4; store ID
+byte "p"; load ID; concat; store CB
+txna ApplicationArgs 1; btoi; store T2
+// 8 octets nuls après le code : la lecture d'une instruction prend 7 octets d'un coup
+load CB; load T2; int 8; +; box_create; assert
+int 0; store T3
+txn GroupIndex; int 1; +; store T1
+dp_loop:
+load T1; global GroupSize; ==; bnz dp_end
+load T1; gtxns TypeEnum; int appl; ==; bz dp_end
+load T1; gtxns ApplicationID; global CurrentApplicationID; ==; bz dp_end
+load T1; gtxnsa ApplicationArgs 0; byte "x"; ==; bz dp_end
+load CB; load T3; load T1; gtxnsa ApplicationArgs 1
+dup; len; load T3; +; store T3
+box_replace
+load T1; int 1; +; store T1
+b dp_loop
+dp_end:
+load T3; load T2; ==; assert
+// en-tête : « PV1 », nombre de points d'entrée, table contenue dans le programme
+load CB; int 0; int 4; box_extract
+dup; extract 0 3; byte "PV1"; ==
+swap; int 3; getbyte; int 6; *; int 4; +; load T2; <=
+&&; bz e_badprog
+load ID; log
+
+// tout appel finit son journal par l'excédent de l'hôte (8 octets) : une simulation dit ainsi quel dépôt de stockage joindre
+m_end:
+callsub surplus
+itob
+log
+int 1
+return
+
+// ───────────────────────────── appel d'un point d'entrée
+
+// [1] = programme(4) entrée(1) relances de budget(2) ; [2] = arguments, un mot chacun ;
+// [3] = textes longs et listes, prolongés par l'argument 1 des transactions « x » qui suivent
+m_invoke:
+txna ApplicationArgs 1
+dup; extract 0 4; store ID
+dup; int 4; getbyte; store T8
+int 5; extract_uint16; store T9
+// budget : chaque appel interne (application vide créée et supprimée) ajoute 700
+op_loop:
+load T9; bz op_done
+itxn_begin
+int appl; itxn_field TypeEnum
+int DeleteApplication; itxn_field OnCompletion
+byte 0x0d8101; dup; itxn_field ApprovalProgram; itxn_field ClearStateProgram
+int 0; itxn_field Fee
+itxn_submit
+load T9; int 1; -; store T9
+b op_loop
+op_done:
+// la transaction précédente du groupe : paiement de l'appelant à l'hôte (commission + montant joint)
+txn GroupIndex; int 1; -
+dup; gtxns TypeEnum; int pay; ==; assert
+dup; gtxns Sender; txn Sender; ==; assert
+dup; gtxns Receiver; global CurrentApplicationAddress; ==; assert
+gtxns Amount; store T0
+load T0; byte "f"; app_global_get; <; bnz e_feereq
+byte "p"; load ID; concat; dup; store CB
+box_len; bury 1; bz e_unkprog
+load CB; int 3; int 1; box_extract; btoi; load T8; <=; bnz e_unkentry
+load CB; load T8; int 6; *; int 4; +; int 6; box_extract; store T13
+load T13; int 4; getbyte; int 2; &; bnz e_notported
+load T0; byte "f"; app_global_get; -; dup; store ATT
+bz i_free
+load T13; int 4; getbyte; int 1; &; bz e_notpayable
+load ID; callsub natname; dup; callsub getu; load ATT; +; callsub setu
+i_free:
+byte "a"; dup; app_global_get; byte "f"; app_global_get; +; app_global_put
+byte "d"; dup; app_global_get; load T0; +; app_global_put
+txna ApplicationArgs 2
+dup; len; load T13; int 2; getbyte; int 32; *; !=; bnz e_badargs
+load T13; int 3; getbyte; load T13; int 2; getbyte; callsub zfill; store LOC
+txn Sender; store CALLER
+global CurrentApplicationAddress; extract 0 24; dup; store TAG
+int 4; bzero; concat; load ID; concat; store THIS
+int 0; store DEPTH
+int 0; store CD
+EMPTY; store LISTS
+load T13; int 0; extract_uint16; store PC
+// la suite des arguments : [3], puis l'argument 1 de chaque « x » qui suit
+txna ApplicationArgs 3
+txn GroupIndex; int 1; +; store T1
+mo_loop:
+load T1; global GroupSize; ==; bnz mo_end
+load T1; gtxns TypeEnum; int appl; ==; bz mo_end
+load T1; gtxns ApplicationID; global CurrentApplicationID; ==; bz mo_end
+load T1; gtxnsa ApplicationArgs 0; byte "x"; ==; bz mo_end
+load T1; gtxnsa ApplicationArgs 1; concat
+load T1; int 1; +; store T1
+b mo_loop
+mo_end:
+store T0
+int 0; store T1
+// textes longs (rang, longueur sur 2 octets, octets) et listes (0xFE, rang, nombre sur 2 octets, mots)
+bp_loop:
+load T1; load T0; len; >=; bnz loop
+load T0; load T1; getbyte
+dup; int 254; ==; bnz bp_list
+dup; int 255; ==; bnz e_badargs
+store T2
+load T0; load T1; int 1; +; extract_uint16; store T3
+load T0; load T1; int 3; +; load T3; extract3; callsub intern
+callsub setarg
+load T1; int 3; +; load T3; +; store T1
+b bp_loop
+bp_list:
+pop
+load T0; load T1; int 1; +; getbyte; store T2
+load T0; load T1; int 2; +; extract_uint16; store T3
+// l'argument désigne la liste : (rang du premier mot << 16) | nombre de mots
+load LISTS; len; int 32; /; int 65536; *; load T3; +; itob
+callsub setarg
+load LISTS; load T0; load T1; int 4; +; load T3; int 32; *; extract3; concat; store LISTS
+load T1; int 4; +; load T3; int 32; *; +; store T1
+b bp_loop
+
+// pile : valeur ; T2 : rang de l'argument qu'elle remplace
+setarg:
+P32
+load T2; load T13; int 2; getbyte; >=; bnz e_badargs
+load LOC; load T2; int 32; *; uncover 2; replace3; store LOC
+retsub
+
+// pile : arguments (n mots), nombre de variables, n → variables du cadre (les arguments, puis des zéros)
+zfill:
+dup2; >; bz zf0
+-; int 32; *; bzero; concat
+retsub
+zf0:
+pop; pop
+retsub
+
+// ───────────────────────────── boîtes de la comptabilité (entiers de 64 bits ; zéro : pas de boîte)
+
+natname:
+byte "n"; swap; concat
+retsub
+
+// nom → entier
+getu:
+box_get; bz gu0
+btoi
+retsub
+gu0:
+pop; int 0
+retsub
+
+// nom, entier
+setu:
+dup; bz su_del
+itob; box_put
+retsub
+su_del:
+pop; box_del; pop
+retsub
+
+// montant (mot) → entier ; au-delà de 64 bits personne ne le détient
+amt:
+P32; dup; extract 0 24; bitlen; bnz e_insufficient
+int 24; extract_uint64
+retsub
+
+// jeton (mot) → identifiant de l'actif sur 8 octets
+asset8:
+P32; dup; extract 0 24; bitlen; bnz e_unkaddr
+extract 24 8
+retsub
+
+// mot → numéro du programme dont c'est l'adresse (0 : ce n'est pas un programme) ; T10 : le mot sur 32 octets
+progid:
+P32; dup; store T10
+dup; len; int 32; !=; bnz pi_no
+dup; extract 0 24; load TAG; ==; bz pi_no
+int 24; extract_uint64
+dup; byte "n"; app_global_get; <=; bnz pi_ok
+pi_no:
+pop; int 0
+pi_ok:
+retsub
+
+// ───────────────────────────── état d'un programme
+
+// emplacement → nom de sa boîte, dans l'espace du programme courant
+sbox:
+P32; byte "s"; load ID; concat; swap; concat
+retsub
+
+// nom, valeur → range le mot (un mot nul n'est pas rangé : la boîte est effacée)
+put:
+dup; EMPTY; b==; bnz put_del
+P32; box_put
+retsub
+put_del:
+pop; box_del; pop
+retsub
+
+// ───────────────────────────── textes
+// Jusqu'à 31 octets : dans le mot (octets à gauche, longueur dans le dernier octet). Au-delà (1 024
+// au plus) : le mot est le SHA-256 du contenu, terminé par 0xFF, et les octets sont dans la boîte
+// « t » ‖ mot, commune à tous les programmes.
+
+// octets → mot
+intern:
+dup; len; store T14
+load T14; bz in_done
+load T14; int 31; >; bnz in_long
+int 31; load T14; -; bzero; concat; load T14; itob; extract 7 1; concat
+in_done:
+retsub
+in_long:
+load T14; int 1024; >; bnz e_toolong
+dup; sha256; byte 0xff; replace2 31
+dup; byte "t"; swap; concat
+dup; box_len; bury 1; bnz in_have
+uncover 2; box_put
+retsub
+in_have:
+pop; swap; pop
+retsub
+
+// mot → octets
+bytesof:
+P32; dup; int 31; getbyte
+dup; int 255; ==; bnz bo_long
+dup; int 31; >; bz bo_ok
+pop; int 31
+bo_ok:
+int 0; swap; extract3
+retsub
+bo_long:
+pop; byte "t"; swap; concat; box_get; bz e_badargs
+retsub
+
+// ───────────────────────────── types entiers (octet de type : nombre d'octets, 0 = 32 ; 0x80 = signé)
+
+// octet de type → nombre d'octets
+tybytes:
+int 127; &
+dup; bz tb32
+dup; int 32; <=; bnz tb_ok
+tb32:
+pop; int 32
+tb_ok:
+retsub
+
+// pile : valeur ; T2 : octet de type → valeur repliée dans le type
+wrap:
+P32
+load T2; callsub tybytes
+dup; int 32; ==; bnz w_id
+store T3
+int 32; load T3; -; load T3; extract3
+load T2; int 128; &; bz w_end
+dup; int 0; getbit; bz w_end
+int 32; load T3; -; bzero; b~; swap; concat
+w_end:
+retsub
+w_id:
+pop
+retsub
+
+// mot de 32 octets en complément à deux → signe (dessous), grandeur (dessus)
+sm:
+dup; int 0; getbit
+dup; bz sm_pos
+swap; TWO256; swap; b-
+retsub
+sm_pos:
+swap
+retsub
+
+// résultat d'une multiplication : 32 octets au plus
+chk32:
+dup; len; int 32; >; bnz e_w3
+retsub
+
+// n → les n mots du haut de la pile, bout à bout, dans l'ordre où ils ont été empilés
+gather:
+store T6
+EMPTY; store T7
+g_loop:
+load T6; bz g_end
+P32; load T7; concat; store T7
+load T6; int 1; -; store T6
+b g_loop
+g_end:
+load T7
+retsub
+
+// ───────────────────────────── la machine
+
+next:
+load PC; +; store PC
+loop:
+load CB; load PC; int 7; box_extract
+dup; store W
+int 0; getbyte
+switch bad op01 op02 bad bad bad bad bad bad bad bad bad bad bad bad bad op10 op11 op12 op13 op14 op15 op16 op17 op18 op19 op1a bad bad bad bad bad op20 op21 op22 op23 op24 op25 op26 op27 bad bad bad bad bad bad bad bad op30 op31 op32 op33 op34 op35 op36 op37 bad bad bad bad bad bad bad bad op40 op41 op42 e_w1 op44 op45 op46 bad bad bad bad bad bad bad bad bad op19 bad bad bad bad bad bad bad bad bad bad bad bad bad bad bad op60 op61 bad bad bad op65 op66 op67 op68 bad bad bad bad bad bad bad op70 op71 op72 op73 op74 op75 op76
+bad:
+b e_badprog
+
+// PUSH32
+op01:
+load CB; load PC; int 1; +; int 32; box_extract
+int 33; b next
+
+// PUSH1
+op02:
+load W; extract 1 1
+int 2; b next
+
+// LOADL
+op10:
+load LOC; W1; int 32; *; int 32; extract3
+int 2; b next
+
+// STOREL
+op11:
+P32
+load LOC; W1; int 32; *; uncover 2; replace3; store LOC
+int 2; b next
+
+// CALLER, SELF, NOW, VALUE
+op12:
+load CALLER
+int 1; b next
+op13:
+load THIS
+int 1; b next
+op14:
+global LatestTimestamp; byte "e"; app_global_get; -; itob
+int 1; b next
+op15:
+load ATT; itob
+int 1; b next
+
+// POP (`len` : seulement une suite d'octets)
+op16:
+len; pop
+int 1; b next
+
+// SIGNED : cette adresse a-t-elle autorisé l'appel ? l'appelant, ou l'expéditeur d'un appel « c » du même groupe
+op17:
+P32
+dup; load CALLER; ==; bnz sg_yes
+load DEPTH; bnz sg_no
+store T0
+int 0; store T1
+sg_loop:
+load T1; global GroupSize; ==; bnz sg_no0
+load T1; gtxns Sender; load T0; ==; bz sg_next
+load T1; gtxns TypeEnum; int appl; ==; bz sg_next
+load T1; gtxns ApplicationID; global CurrentApplicationID; ==; bz sg_next
+load T1; gtxnsa ApplicationArgs 0; byte "c"; ==; bnz sg_yes0
+sg_next:
+load T1; int 1; +; store T1
+b sg_loop
+sg_yes:
+pop
+sg_yes0:
+int 1; itob
+int 1; b next
+sg_no:
+pop
+sg_no0:
+int 0; itob
+int 1; b next
+
+// CALLI : sous-programme — adresse (2 octets), nombre d'arguments, nombre de variables
+op18:
+load CD; int 16; >=; bnz e_deep
+load W; int 3; getbyte; dup; store T8; callsub gather; store T9
+// l'appelant garde sur la pile ses variables et son adresse de retour
+load LOC
+load PC; int 5; +; itob
+load T9; load W; int 4; getbyte; load T8; callsub zfill; store LOC
+load W; int 1; extract_uint16; store PC
+load CD; int 1; +; store CD
+b loop
+
+// HASH et KEY : SHA-256 des n mots du haut de la pile
+op19:
+W1; callsub gather; sha256
+int 2; b next
+
+// OTSV : signature à usage unique (Winternitz, w = 16, SHA-256 ; voir src/wots.ts) — clé, message, liste
+op1a:
+P32; store T0
+P32; store T1
+P32; store T2
+load T0; int 30; extract_uint16; int 67; !=; bnz ots_no
+load T0; int 22; extract_uint64; int 32; *; store T3
+load T3; int 2144; +; load LISTS; len; >; bnz ots_no
+int 0; store T4
+int 0; store T5
+EMPTY; store T6
+ots_i:
+load T4; int 67; ==; bnz ots_done
+load T4; int 64; <; bz ots_ck
+load T1; load T4; int 2; /; getbyte
+load T4; int 1; &; bnz ots_low
+int 4; shr
+b ots_d
+ots_low:
+int 15; &
+ots_d:
+dup; int 15; swap; -; load T5; +; store T5
+b ots_x
+ots_ck:
+load T5; int 66; load T4; -; int 4; *; shr; int 15; &
+ots_x:
+store T7
+load LISTS; load T3; load T4; int 32; *; +; int 32; extract3; store T8
+load T4; itob; extract 7 1; store T9
+ots_j:
+load T7; int 15; ==; bnz ots_jend
+load T8; load T9; concat; load T7; itob; extract 7 1; concat; sha256; store T8
+load T7; int 1; +; store T7
+b ots_j
+ots_jend:
+load T6; load T8; concat; store T6
+load T4; int 1; +; store T4
+b ots_i
+ots_done:
+load T6; sha256; load T2; ==; itob
+int 1; b next
+ots_no:
+int 0; itob
+int 1; b next
+
+// SLOTK : emplacement d'un élément de table = SHA-256(programme, état, 1, clé)
+op20:
+P32
+load ID; load W; extract 1 1; concat; byte 0x01; concat; swap; concat; sha256
+int 2; b next
+
+// SLOTV : emplacement d'une variable = SHA-256(programme, état, 0, 0)
+op21:
+load ID; load W; extract 1 1; concat; int 33; bzero; concat; sha256
+int 2; b next
+
+// ADDK
+op22:
+load W; extract 1 1; b+; LOW32
+int 2; b next
+
+// SLOAD
+op23:
+callsub sbox; box_get; pop
+int 1; b next
+
+// SSTORE : emplacement, puis valeur
+op24:
+callsub sbox; swap; callsub put
+int 1; b next
+
+// RECCHK : lire ou modifier un enregistrement absent échoue
+op25:
+dup; callsub sbox; box_len; bury 1; bz e_recmissing
+int 1; b next
+
+// CREATE : l'enregistrement ne doit pas exister
+op26:
+callsub sbox
+dup; box_len; bury 1; bnz e_w1
+int 1; itob; P32; box_put
+int 5; b next
+
+// DELETE : l'enregistrement et ses n mots
+op27:
+P32; store T0
+int 0; store T1
+dl_loop:
+load T0; load T1; itob; b+; LOW32; callsub sbox; box_del; pop
+load T1; W1; ==; bnz dl_end
+load T1; int 1; +; store T1
+b dl_loop
+dl_end:
+int 2; b next
+
+// ARITH : opération (1 octet), type (1 octet), erreur en cas de dépassement (4 octets)
+op30:
+P32; store T1
+P32; store T0
+W2; store T2
+W1; store T3
+load T3; int 3; ==; load T3; int 4; ==; ||; load T1; bitlen; !; &&; bnz e_div0
+load T2; int 128; &; bnz ar_signed
+load T3; int 4; >; bnz u_pow
+load T0; load T1
+load T3; switch u_add u_sub u_mul u_div
+b%
+b u_end
+u_add:
+b+
+b u_end
+u_sub:
+dup2; b<; bnz e_w3
+b-
+b u_end
+u_mul:
+b*
+b u_end
+u_div:
+b/
+b u_end
+// puissance : exponentiation binaire, de gauche à droite ; tout dépassement intermédiaire est un dépassement du résultat
+u_pow:
+byte 0x01; store T4
+int 256; load T1; bitlen; -; store T5
+pw_loop:
+load T5; int 256; ==; bnz pw_end
+load T4; dup; b*; callsub chk32
+load T1; load T5; getbit; bz pw_skip
+load T0; b*; callsub chk32
+pw_skip:
+store T4
+load T5; int 1; +; store T5
+b pw_loop
+pw_end:
+load T4
+u_end:
+dup; load T2; callsub tybytes; bzero; b~; b>; bnz e_w3
+int 7; b next
+// entiers signés : calcul en signe et grandeur, puis retour au complément à deux dans les bornes du type
+ar_signed:
+load T3; int 4; >; bnz e_w3
+load T0; callsub sm; store T0; store T4
+load T1; callsub sm; store T1; store T5
+load T3; switch s_add s_sub s_mul s_div
+load T0; load T1; b%; load T4
+b s_fin
+s_sub:
+load T5; !; store T5
+s_add:
+load T4; load T5; ==; bnz s_same
+load T0; load T1; b>=; bnz s_lbig
+load T1; load T0; b-; load T5
+b s_fin
+s_lbig:
+load T0; load T1; b-; load T4
+b s_fin
+s_same:
+load T0; load T1; b+; load T4
+b s_fin
+s_mul:
+load T0; load T1; b*; load T4; load T5; !=
+b s_fin
+s_div:
+load T0; load T1; b/; load T4; load T5; !=
+s_fin:
+store T4; store T0
+// T1 = 2^(bits − 1)
+byte 0x80; load T2; callsub tybytes; int 1; -; bzero; concat; store T1
+load T4; load T0; bitlen; &&; bnz s_neg
+load T0; load T1; b>=; bnz e_w3
+load T0
+int 7; b next
+s_neg:
+load T0; load T1; b>; bnz e_w3
+TWO256; load T0; b-
+int 7; b next
+
+// CMP : opération, signé (ordre signé : on inverse le bit de signe)
+op31:
+W2; bz c_go
+TOP; b^; swap; TOP; b^; swap
+c_go:
+W1; switch c_eq c_ne c_lt c_le c_gt
+b>=
+b c_end
+c_eq:
+b==
+b c_end
+c_ne:
+b!=
+b c_end
+c_lt:
+b<
+b c_end
+c_le:
+b<=
+b c_end
+c_gt:
+b>
+c_end:
+itob
+int 3; b next
+
+// NOT
+op32:
+EMPTY; b==; itob
+int 1; b next
+
+// BIT : et, ou, ou exclusif, décalages (type : 1 octet)
+op33:
+W1; switch bi_and bi_or bi_xor
+P32; store T1
+P32; store T0
+W2; store T2
+load T1; byte 0x0100; b>=; store T4
+W1; int 3; ==; bz bi_shr
+// décalage à gauche, replié dans le type
+EMPTY
+load T4; bnz bi_w
+pop
+int 32; bzero; int 255; load T1; int 31; getbyte; -; int 1; setbit
+load T0; b*
+int 64; bzero; b|; extract 32 32
+bi_w:
+callsub wrap
+int 3; b next
+bi_shr:
+// décalage à droite ; arithmétique (le signe est propagé) pour un entier signé négatif
+load T2; int 128; &; load T0; int 0; getbit; &&; store T5
+load T4; bnz shr_big
+load T0
+load T5; bz shr_go
+b~
+shr_go:
+int 32; bzero; int 255; load T1; int 31; getbyte; -; int 1; setbit
+b/
+load T5; bz shr_end
+P32; b~
+b shr_end
+shr_big:
+EMPTY
+load T5; bz shr_end
+P32; b~
+shr_end:
+int 3; b next
+bi_and:
+b&
+int 3; b next
+bi_or:
+b|
+int 3; b next
+bi_xor:
+b^
+int 3; b next
+
+// BNOT
+op34:
+P32; b~
+W1; store T2
+callsub wrap
+int 2; b next
+
+// CAST
+op35:
+W1; store T2
+callsub wrap
+int 2; b next
+
+// MINMAX : lequel (0 = min), signé
+op36:
+P32; store T1
+P32; store T0
+load T1; load T0
+load T0; load T1
+W2; bz mm_cmp
+TOP; b^; swap; TOP; b^; swap
+mm_cmp:
+b<
+W1; !; ==
+select
+int 3; b next
+
+// MASKADDR : une adresse occupe déjà les 32 octets du mot
+op37:
+int 1; b next
+
+// JUMP, JZ, JNZ
+op40:
+load W; int 1; extract_uint16; store PC
+b loop
+op41:
+EMPTY; b==; bnz op40
+int 3; b next
+op42:
+EMPTY; b==; bz op40
+int 3; b next
+
+// EMIT : sujet (32 octets), nombre de mots → journal : programme(4) ‖ sujet ‖ mots
+op44:
+load CB; load PC; int 1; +; int 33; box_extract
+dup; extract 0 32; store T0
+int 32; getbyte; callsub gather
+load ID; load T0; concat; swap; concat; log
+int 34; b next
+
+// RET0, RET1
+op45:
+EMPTY
+op46:
+P32
+load CD; bz r_frame
+// fin d'un sous-programme : variables et adresse de retour de l'appelant sont sous la valeur renvoyée
+store T0
+btoi; store PC
+dup; len; pop; store LOC
+load CD; int 1; -; store CD
+load T0
+b loop
+r_frame:
+load DEPTH; bz r_top
+// fin d'un programme appelé : sous la valeur renvoyée, la sentinelle (un entier), puis le cadre de l'appelant
+swap; !; assert
+// la valeur rendue à l'appelant est un mot, pas plus (un programme hostile peut fabriquer une valeur plus longue)
+dup; len; int 32; ==; assert
+store T0
+store CD; store LISTS; store THIS; store CALLER; store ATT; store LOC; store ID; store CB; store PC
+load DEPTH; int 1; -; store DEPTH
+load T0
+b loop
+// fin de l'appel : valeur renvoyée (32 octets) ‖ excédent de l'hôte (8 octets), dernier journal
+r_top:
+callsub surplus; itob; concat; log
+int 1
+return
+
+// NATIVE : from, to, amount
+op60:
+P32; store T0
+P32; store T1
+P32; store T2
+load T2; load CALLER; ==; load T2; load THIS; !=; &&; bz n_self
+// l'appelant ne paie en natif que par le montant joint, déjà crédité au programme
+load ATT; itob; load T0; b!=; bnz e_incorrect
+b n_pay
+n_self:
+load T2; load THIS; !=; bnz e_missauth
+n_pay:
+load T1; load THIS; ==; bnz n_end
+load T0; callsub amt; store T3
+load ID; callsub natname; dup; callsub getu
+dup; load T3; <; bnz e_insufficient
+load T3; -; callsub setu
+// un programme est crédité dans les comptes de l'hôte, un compte est payé réellement
+load T1; callsub progid; dup; bz n_out
+itob; extract 4 4; callsub natname; dup; callsub getu; load T3; +; callsub setu
+b n_end
+n_out:
+pop
+load T3; bz n_end
+itxn_begin
+int pay; itxn_field TypeEnum
+load T1; itxn_field Receiver
+load T3; itxn_field Amount
+int 0; itxn_field Fee
+itxn_submit
+byte "d"; dup; app_global_get; load T3; -; app_global_put
+n_end:
+int 1; b next
+
+// TOKEN : token, from, to, amount
+op61:
+P32; store T0
+P32; store T1
+P32; store T2
+callsub asset8; store T4
+load T2; load THIS; ==; bnz t_self
+// chez l'appelant seulement, et seulement ce qu'il a déposé chez l'hôte (sa bourse)
+load T2; load CALLER; ==; load DEPTH; !; &&; bz e_missauth
+byte "u"; load T4; concat; load T2; concat
+b t_debit
+t_self:
+load T1; load THIS; ==; bnz t_end
+byte "k"; load ID; concat; load T4; concat
+t_debit:
+load T0; callsub amt; store T3
+dup; callsub getu
+dup; load T3; <; bnz e_insufficient
+load T3; -; callsub setu
+// vers un programme : les jetons restent chez l'hôte, seul le compte change
+load T1; callsub progid; dup; bz t_out
+itob; extract 4 4; byte "k"; swap; concat; load T4; concat; dup; callsub getu; load T3; +; callsub setu
+b t_end
+t_out:
+pop
+load T3; bz t_end
+itxn_begin
+int axfer; itxn_field TypeEnum
+load T4; btoi; itxn_field XferAsset
+load T1; itxn_field AssetReceiver
+load T3; itxn_field AssetAmount
+int 0; itxn_field Fee
+itxn_submit
+t_end:
+int 1; b next
+
+// NATBAL
+op65:
+load ID; callsub natname; callsub getu; itob
+int 1; b next
+
+// TOKBAL
+op66:
+callsub asset8; byte "k"; load ID; concat; swap; concat; callsub getu; itob
+int 1; b next
+
+// TOKBALOF : token, who — un programme : ses comptes chez l'hôte ; un compte : ce qu'il détient, bourse comprise
+op67:
+callsub progid; store T0
+callsub asset8; store T4
+load T0; bz tb_acct
+byte "k"; load T0; itob; extract 4 4; concat; load T4; concat; callsub getu; itob
+int 1; b next
+tb_acct:
+load T10; load T4; btoi; asset_holding_get AssetBalance; pop
+byte "u"; load T4; concat; load T10; concat; callsub getu; +; itob
+int 1; b next
+
+// TOKDEC
+op68:
+callsub asset8; btoi; asset_params_get AssetDecimals; bz e_unkaddr
+itob
+int 1; b next
+
+// XCALL : entrée (1 octet), nombre d'arguments (1 octet) — pile : adresse visée, arguments
+op70:
+load DEPTH; int 8; >=; bnz e_deep
+W2; dup; store T8; callsub gather; store T9
+callsub progid; dup; bz e_unkprog
+itob; extract 4 4; store T11
+byte "p"; load T11; concat; store T12
+load T12; int 3; int 1; box_extract; btoi; W1; <=; bnz e_unkentry
+load T12; W1; int 6; *; int 4; +; int 6; box_extract; store T13
+load T13; int 4; getbyte; int 2; &; bnz e_notported
+load T13; int 2; getbyte; load T8; !=; bnz e_badargs
+// le cadre de l'appelant reste sur la pile, sous une sentinelle de type entier que le programme appelé ne peut pas dépiler
+load PC; int 3; +
+load CB; load ID; load LOC; load ATT; load CALLER; load THIS; load LISTS; load CD
+int 0
+load T9; load T13; int 3; getbyte; load T8; callsub zfill; store LOC
+load T13; int 0; extract_uint16; store PC
+load T12; store CB
+load T11; store ID
+int 0; store ATT
+load THIS; store CALLER
+load T10; store THIS
+EMPTY; store LISTS
+int 0; store CD
+load DEPTH; int 1; +; store DEPTH
+b loop
+
+// TLIT : longueur (2 octets), octets
+op71:
+load CB; load PC; int 3; +; load W; int 1; extract_uint16; dup; store T15; box_extract
+callsub intern
+load T15; int 3; +; b next
+
+// TCAT
+op72:
+callsub bytesof; swap; callsub bytesof; swap; concat
+callsub intern
+int 1; b next
+
+// TDEC : entier → son écriture décimale
+op73:
+P32; store T0
+EMPTY; store T1
+td_loop:
+load T0; byte 0x0a; b%; btoi; int 48; +; itob; extract 7 1; load T1; concat; store T1
+load T0; byte 0x0a; b/; dup; store T0
+EMPTY; b==; bz td_loop
+load T1; callsub intern
+int 1; b next
+
+// TLEN
+op74:
+P32; dup; int 31; getbyte
+dup; int 255; ==; bnz tl_long
+swap; pop
+dup; int 31; >; bz tl_ok
+pop; int 31
+tl_ok:
+itob
+int 1; b next
+tl_long:
+pop; byte "t"; swap; concat; box_len; pop; itob
+int 1; b next
+
+// ALEN
+op75:
+P32; int 30; extract_uint16; itob
+int 1; b next
+
+// AGET : liste, rang
+op76:
+P32; store T1
+P32; store T0
+load T1; load T0; int 30; extract_uint16; itob; b>=; bnz e_oob
+load T0; int 22; extract_uint64; load T1; int 24; extract_uint64; +; int 32; *; store T2
+load T2; int 32; +; load LISTS; len; >; bnz e_oob
+load LISTS; load T2; int 32; extract3
+int 1; b next

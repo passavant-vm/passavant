@@ -1,0 +1,20 @@
+# Interpréteur pivot pour Aptos (Move). Voir sources/pivot_host.move.
+#
+#   aptos move compile --package-dir aptos-host --named-addresses pivot_host=0xcafe
+#   aptos move test    --package-dir aptos-host --named-addresses pivot_host=0xcafe --instructions 100000000
+#
+# L'adresse `pivot_host` est celle du compte qui publie le module : elle est donnée à la
+# compilation (`--named-addresses`), jamais lue dans un profil.
+[package]
+name = "PivotHost"
+version = "0.1.0"
+authors = []
+
+[addresses]
+pivot_host = "_"
+
+[dependencies.AptosFramework]
+git = "https://github.com/aptos-labs/aptos-framework.git"
+# branche `mainnet` du 7 décembre 2026, épinglée
+rev = "4f0d278f806da6d7006f98f43a66f774f07e4d37"
+subdir = "aptos-framework"

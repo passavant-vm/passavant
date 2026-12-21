@@ -1,0 +1,68 @@
+{
+  "_lisezmoi": "Réseaux de TEST seulement. Les réseaux en mode « notes » n'ont rien à déposer. Pour les autres (Avalanche, BNB, Polygon, Sepolia, NEAR, TRON), déposez votre propre registre avec la page /deployer du service : il sera noté ici.",
+  "solana-devnet": {
+    "famille": "solana",
+    "mode": "notes",
+    "date": "2026-12-18T13:51:16.829Z"
+  },
+  "cardano-preprod": {
+    "famille": "cardano",
+    "mode": "notes",
+    "date": "2026-12-18T13:51:16.829Z"
+  },
+  "casper-testnet": {
+    "famille": "casper",
+    "mode": "notes",
+    "date": "2026-12-18T14:37:58.894Z"
+  },
+  "ton-testnet": {
+    "famille": "ton",
+    "mode": "notes",
+    "date": "2026-12-18T15:22:55.000Z"
+  },
+  "bitcoin-signet": {
+    "famille": "bitcoin",
+    "mode": "notes",
+    "date": "2026-12-18T23:16:28.000Z"
+  },
+  "xrpl-testnet": {
+    "famille": "xrpl",
+    "mode": "notes",
+    "date": "2026-12-20T10:00:00.000Z"
+  },
+  "tezos-shadownet": {
+    "famille": "tezos",
+    "mode": "notes",
+    "date": "2026-12-20T09:00:00.000Z"
+  },
+  "starknet-sepolia": {
+    "famille": "starknet",
+    "mode": "notes",
+    "date": "2026-12-20T08:00:00.000Z"
+  },
+  "cosmos-testnet": {
+    "famille": "cosmos",
+    "mode": "notes",
+    "date": "2026-12-19T16:30:00.000Z"
+  },
+  "aptos-testnet": {
+    "famille": "aptos",
+    "mode": "notes",
+    "date": "2026-12-19T15:00:00.000Z"
+  },
+  "sui-testnet": {
+    "famille": "sui",
+    "mode": "notes",
+    "date": "2026-12-19T13:00:00.000Z"
+  },
+  "algorand-testnet": {
+    "famille": "algorand",
+    "mode": "notes",
+    "date": "2026-12-19T11:00:00.000Z"
+  },
+  "stellar-testnet": {
+    "famille": "stellar",
+    "mode": "notes",
+    "date": "2026-12-19T10:23:46.000Z"
+  }
+}

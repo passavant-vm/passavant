@@ -1,0 +1,10 @@
+node_modules
+dist
+src/*.js
+.ligo/
+target/
+donnees/
+# assemblages navigateur (refaits par npm run assembler dans navigateur/assemblage/*)
+navigateur/cardano-csl.mjs
+navigateur/cardano-csl.wasm
+navigateur/meteor-near.mjs

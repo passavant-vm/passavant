@@ -1,0 +1,13 @@
+# Interpréteur pivot pour Sui (Sui Move, édition 2024).
+# Le cadre de Sui est épinglé sur l'étiquette de la version de l'outil (sui 1.85.2, e36218779b8c).
+[package]
+name = "pivot_host"
+edition = "2024"
+implicit-dependencies = false
+
+[dependencies]
+std = { git = "https://github.com/MystenLabs/sui.git", subdir = "crates/sui-framework/packages/move-stdlib", rev = "testnet-v1.85.2" }
+sui = { git = "https://github.com/MystenLabs/sui.git", subdir = "crates/sui-framework/packages/sui-framework", rev = "testnet-v1.85.2" }
+
+[addresses]
+pivot_host = "0x0"

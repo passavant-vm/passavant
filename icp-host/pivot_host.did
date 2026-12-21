@@ -1,0 +1,87 @@
+type Event = record { topic : blob; data : vec blob; program : nat32 };
+type InitArgs = record {
+  // commission par appel, dans la plus petite unité du grand livre natif
+  fee : nat;
+  // origine de l'heure vue par les programmes, en secondes Unix : ils lisent l'heure du protocole
+  // moins cette origine. 0 = l'heure Unix. Les essais s'en servent parce qu'un scénario commence à
+  // l'heure 1 alors que le protocole (et PocketIC) n'accepte pas d'heure antérieure à mai 2021.
+  time_origin : nat64;
+  // grand livre ICRC-1/ICRC-2 qui tient lieu de monnaie native
+  native_ledger : principal;
+};
+type InvokeArgs = record {
+  id : nat32;
+  // textes longs, listes et cosignatures (voir `run_call`)
+  texts : blob;
+  // valeur native passée au programme, prise dans la bourse de l'appelant (en plus de la commission)
+  value : nat;
+  // un mot de 32 octets par argument
+  args : vec blob;
+  entry : nat8;
+  // les comptes cités par ces mots (pour que l'hôte sache à qui payer)
+  accounts : vec principal;
+};
+type InvokeResult = record {
+  // mot renvoyé par le point d'entrée (nul s'il ne renvoie rien)
+  ret : blob;
+  // paiements sortants que le grand livre n'a pas acceptés : ils restent dans la bourse du bénéficiaire
+  unpaid : nat32;
+  // instructions wasm exécutées pour cet appel, tous messages compris (compteur du protocole)
+  instructions : nat64;
+  events : vec Event;
+};
+type LedgerInfo = record { fee : nat; decimals : nat8 };
+type Result = variant { Ok : nat; Err : text };
+service : (InitArgs) -> {
+  // Dépose un programme pivot compilé (immuable) et renvoie son identifiant.
+  add_program : (blob) -> (nat32);
+  // Dépôt dans la bourse de l'appelant : l'hôte prélève `amount` chez lui auprès du grand livre
+  // (`icrc2_transfer_from` : l'appelant a d'abord autorisé l'hôte par `icrc2_approve`). La bourse
+  // n'est créditée qu'une fois le transfert réussi. Rend le nouveau contenu de la bourse.
+  deposit : (principal, nat) -> (Result);
+  event_count : () -> (nat64) query;
+  // Événements gardés par l'hôte, du plus ancien au plus récent, à partir du rang `from` (500 au plus par requête).
+  events : (nat64, nat32) -> (vec Event) query;
+  fee : () -> (nat) query;
+  fees_accrued : () -> (nat) query;
+  // Hachage de mots, tel que le calcule l'instruction de clé dérivée.
+  hash_words : (vec blob) -> (blob) query;
+  // Appelle le point d'entrée `entry` du programme `id`. `args` : un mot par argument ;
+  // `accounts` : les principaux cités par ces mots ; `texts` : les textes longs passés en arguments
+  // (rang de l'argument sur 1 octet, longueur sur 2, octets), puis listes et cosignatures.
+  // `value` et la commission sont prises dans la bourse native de l'appelant.
+  // 
+  // Le programme s'exécute en entier dans le premier message : une erreur arrête ce message et le
+  // protocole annule tout. Les paiements sortants, déjà inscrits dans les bourses, sont ensuite
+  // poussés un à un vers les grands livres ; la réponse arrive après.
+  invoke : (InvokeArgs) -> (InvokeResult);
+  // Monnaie native détenue par un programme.
+  native_balance : (nat32) -> (nat) query;
+  // Grand livre ICRC qui tient lieu de monnaie native.
+  native_ledger : () -> (principal) query;
+  owner : () -> (principal) query;
+  // Lecture brute de l'état d'un programme.
+  peek : (nat32, nat8, bool, blob, nat32) -> (blob) query;
+  // Adresse d'un programme : ce qu'il voit comme `self`, ce qu'un programme appelé voit comme
+  // appelant, et ce qu'on vise pour l'appeler ou le payer. Ce n'est le mot d'aucun principal.
+  program_address : (nat32) -> (blob) query;
+  program_count : () -> (nat32) query;
+  // Ce qu'un compte a chez l'hôte auprès d'un grand livre (natif ou jeton) : déposé et pas encore
+  // prélevé par un programme, ou reçu d'un programme et pas encore envoyé.
+  purse : (principal, principal) -> (nat) query;
+  // Lit les décimales et les frais d'un grand livre (deux appels asynchrones) et l'inscrit.
+  // À refaire si le grand livre change ses frais. Nécessaire aussi pour le grand livre natif.
+  register_token : (principal) -> (LedgerInfo);
+  set_fee : (nat) -> ();
+  // Origine de l'heure vue par les programmes (secondes Unix).
+  time_origin : () -> (nat64) query;
+  // Jetons détenus par un programme.
+  token_balance : (nat32, principal) -> (nat) query;
+  transfer_ownership : (principal) -> ();
+  // Rend à l'appelant `amount` de sa bourse (il reçoit `amount` moins les frais du grand livre).
+  withdraw : (principal, nat) -> (Result);
+  // Verse les commissions perçues (moins les frais du grand livre). Si le transfert échoue, elles sont réinscrites.
+  withdraw_fees : (principal) -> (bool);
+  // Mot de 256 bits qui représente un principal dans les programmes.
+  word_of : (principal) -> (blob) query;
+}

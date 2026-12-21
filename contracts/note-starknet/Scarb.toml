@@ -1,0 +1,11 @@
+[package]
+name = "aelora_note"
+version = "0.1.0"
+edition = "2024_07"
+
+[dependencies]
+starknet = "2.22.0"
+
+[[target.starknet-contract]]
+sierra = true
+casm = true

@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Déposer le registre de sauvegardes — réseau de TEST</title>
+<style>
+  body { font: 15px/1.5 system-ui, sans-serif; background: #141824; color: #eee; margin: 0; padding: 24px; }
+  main { max-width: 760px; margin: auto; }
+  h1 { color: #ffd879; font-size: 22px; }
+  .alerte { border: 3px solid #ff8a3a; background: #3a2412; color: #ffd2b0; padding: 12px 16px; border-radius: 10px; margin: 12px 0; font-size: 16px; }
+  .alerte b { color: #fff; }
+  .etape { background: #1d2333; border: 1px solid #3a4360; border-radius: 10px; padding: 12px 16px; margin: 12px 0; }
+  .etape h2 { margin: 0 0 6px; font-size: 17px; color: #ffe9a8; }
+  button { font: inherit; padding: 8px 14px; border-radius: 8px; border: 1px solid #e2b24a; background: #2b3142; color: #ffe9a8; cursor: pointer; }
+  button:disabled { opacity: .4; cursor: default; }
+  select { font: inherit; padding: 4px; background: #0f121a; color: #eee; border: 1px solid #556; }
+  .ok { color: #9be89b; } .ko { color: #ff8a8a; } .att { color: #ffe9a8; }
+  .petit { font-size: 12px; opacity: .7; }
+  code { background: #0f121a; padding: 1px 5px; border-radius: 4px; word-break: break-all; }
+  a { color: #8cc8ff; }
+  #journal { white-space: pre-wrap; font: 12px ui-monospace, monospace; background: #0f121a; padding: 8px; border-radius: 8px; min-height: 40px; }
+</style>
+</head>
+<body>
+<main>
+<h1>⛓ Déposer le registre de sauvegardes</h1>
+
+<div class="alerte">
+  ⚠ <b>RÉSEAU DE TEST SEULEMENT.</b> Cette page dépose le registre sur <b class="nomR">Avalanche Fuji</b>, un réseau d'essai.
+  Les <span class="symR">AVAX</span> de ce réseau sont des <b><span class="symR">AVAX</span> de test, gratuits, sans valeur</b>, reçus d'un robinet (faucet).
+  N'envoyez jamais de vrais <span class="symR">AVAX</span> sur ce compte pour ça, et <b>ne donnez jamais votre phrase secrète</b>
+  (12 ou 24 mots) à personne ni à aucune page : MetaMask ne la demande jamais pour signer.
+</div>
+<div class="alerte" style="border-color:#e2b24a;background:#2c2614;color:#ffe9a8">
+  Deux transactions, chacune montrée et signée par MetaMask : <b>1</b> l'interpréteur (le gros morceau),
+  <b>2</b> le registre dedans. Ensuite l'adresse est notée dans <code>registre/reseaux.json</code> et les jeux
+  proposent « Test : <span class="nomR">Avalanche Fuji</span> ». Cette page ne voit aucune clé et ne contacte aucun réseau elle-même :
+  tout passe par MetaMask.
+</div>
+
+<div class="etape">
+  <h2>Réseau</h2>
+  <select id="reseau"></select>
+  <div id="infoReseau" class="petit"></div>
+</div>
+
+<div class="etape">
+  <h2>① Connecter MetaMask</h2>
+  <button id="bConnecter">Connecter MetaMask</button> <button id="bChanger" disabled>Passer sur ce réseau</button>
+  <div id="compte"></div>
+</div>
+
+<div class="etape">
+  <h2>② Coût estimé</h2>
+  <button id="bEstimer" disabled>Estimer</button>
+  <div id="cout"></div>
+</div>
+
+<div class="etape">
+  <h2>③ Déposer l'interpréteur (transaction 1)</h2>
+  <button id="bInterpreteur" disabled>Déposer l'interpréteur</button>
+  <div id="etatInterpreteur"></div>
+</div>
+
+<div class="etape">
+  <h2>④ Déposer le registre dans l'interpréteur (transaction 2)</h2>
+  <button id="bProgramme" disabled>Déposer le registre</button>
+  <div id="etatProgramme"></div>
+</div>
+
+<div class="etape">
+  <h2>⑤ Résultat</h2>
+  <div id="resultat" class="petit">—</div>
+</div>
+
+<div id="journal"></div>
+<p class="petit">Servie par le service local (<code>node registre/service.ts</code>). Pas à pas : <code>registre/PASSER-SUR-FUJI.md</code>.</p>
+</main>
+
+<script type="module">
+import { PortefeuilleEvm, ErreurPortefeuille, montant } from "/evm-navigateur.mjs";
+
+const $ = (id) => document.getElementById(id);
+const journal = (t) => { $("journal").textContent += new Date().toLocaleTimeString() + "  " + t + "\n"; };
+const dire = (id, txt, cls = "", lien) => {
+  const el = $(id); el.textContent = txt; el.className = cls;
+  if (lien) { el.append(" "); const a = document.createElement("a"); a.href = lien; a.target = "_blank"; a.rel = "noopener noreferrer"; a.textContent = "voir dans l'explorateur ↗"; el.append(a); }
+};
+const PHRASES = {
+  sansPortefeuille: "Aucun portefeuille dans ce navigateur : installez l'extension MetaMask, puis rechargez la page.",
+  refuse: "Refusé dans MetaMask (rien n'a été envoyé).",
+  mauvaisReseau: "MetaMask n'est pas sur le bon réseau : cliquez « Passer sur ce réseau ».",
+  pasAssez: "Pas assez de monnaie de test pour les frais. Allez en chercher gratuitement sur le robinet (voir plus haut), puis réessayez.",
+  delai: "Toujours en attente de confirmation : regardez la transaction dans l'explorateur, puis rechargez la page.",
+};
+const phrase = (e) => (e instanceof ErreurPortefeuille && PHRASES[e.code]) || ("Erreur : " + String(e?.message ?? e).slice(0, 200));
+
+let reseaux = [], art = null, p = null, compte = null;
+const reseau = () => reseaux.find((r) => r.id === $("reseau").value);
+const memo = (k) => `registre:deployer:${reseau()?.id}:${k}`;
+const monnaie = () => reseau()?.monnaie?.symbol ?? "";
+
+async function init() {
+  try {
+    const [r1, r2] = await Promise.all([fetch("/reseaux").then((r) => r.json()), fetch("/registre-evm.json").then((r) => r.json())]);
+    if (r2.erreur) throw new Error(r2.erreur);
+    reseaux = (r1.reseaux ?? []).filter((r) => r.famille === "evm" && r.actif && r.reseau === "testnet");
+    art = r2;
+  } catch (e) { journal("service injoignable : " + e.message); return; }
+  for (const r of reseaux) { const o = document.createElement("option"); o.value = r.id; o.textContent = r.nom + (r.deploiement ? " — déjà déposé" : ""); $("reseau").append(o); }
+  $("reseau").onchange = choisir;
+  choisir();
+  journal(`artefacts : interpréteur ${art.interpreteur.taille} octets (plafond 24 576), registre ${(art.programme.code.length - 2) / 2} octets`);
+}
+function choisir() {
+  const r = reseau(); if (!r) return;
+  p = new PortefeuilleEvm({ reseau: r, artefacts: art });
+  const i = $("infoReseau"); i.textContent = `chainId ${r.chainId} · monnaie ${r.monnaie.symbol} (de test) · robinet : ${r.robinet || "—"}`;
+  for (const e of document.querySelectorAll(".nomR")) e.textContent = r.nom;
+  for (const e of document.querySelectorAll(".symR")) e.textContent = r.monnaie.symbol;
+  if (!r.deploiement) dire("resultat", "Pas encore déposé sur ce réseau.");
+  if (r.deploiement) dire("resultat", `Déjà déposé : interpréteur ${r.deploiement.registre}, registre n°${r.deploiement.programme} (${r.deploiement.date}). Redéposer remplacera l'adresse notée (l'ancienne est gardée dans _anciens).`, "ok", p.lien("address", r.deploiement.registre));
+  const hote = localStorage.getItem(memo("hote"));
+  if (hote) dire("etatInterpreteur", `Interpréteur déjà déposé par cette page : ${hote}`, "ok", p.lien("address", hote));
+  if (!p.present()) dire("compte", PHRASES.sansPortefeuille, "ko");
+}
+async function majCompte() {
+  const bon = await p.surLeBonReseau();
+  const solde = BigInt(await p.demander("eth_getBalance", [compte, "latest"]));
+  dire("compte", `Compte : ${compte} · solde ${montant(solde)} ${monnaie()} · ${bon ? "réseau ✓ " + reseau().nom : "⚠ autre réseau (n°" + (await p.numeroChaine()) + ")"}`, bon ? "ok" : "ko");
+  $("bChanger").disabled = bon;
+  $("bEstimer").disabled = $("bInterpreteur").disabled = !bon;
+  $("bProgramme").disabled = !bon || !localStorage.getItem(memo("hote"));
+  return bon;
+}
+const garde = (f) => async () => { try { await f(); } catch (e) { journal(phrase(e)); return e; } };
+
+$("bConnecter").onclick = garde(async () => {
+  try { compte = await p.connecter(); } catch (e) { dire("compte", phrase(e), "ko"); throw e; }
+  journal("connecté : " + compte);
+  await majCompte();
+  p.eth.on?.("chainChanged", () => majCompte().catch(() => {}));
+  p.eth.on?.("accountsChanged", (l) => { compte = l?.[0]?.toLowerCase() ?? null; if (compte) majCompte().catch(() => {}); });
+});
+$("bChanger").onclick = garde(async () => { await p.changerReseau(); journal("réseau : " + reseau().nom); await majCompte(); });
+
+$("bEstimer").onclick = garde(async () => {
+  dire("cout", "Estimation…", "att");
+  try {
+    const e = await p.estimerInterpreteur(compte);
+    const prog = 450_000n * e.prix; // ordre de grandeur du dépôt du registre (323 000 gaz mesurés en local, + marge), estimé exactement à l'étape ④
+    dire("cout", `Transaction 1 (interpréteur) : ~${e.gaz.toLocaleString("fr")} gaz × ${montant(e.prix, 9, 2)} gwei ≈ ${montant(e.cout)} ${monnaie()}\n` +
+      `Transaction 2 (registre) : ≈ ${montant(prog)} ${monnaie()} (estimée exactement juste avant)\n` +
+      `Solde : ${montant(e.solde)} ${monnaie()} — ${e.solde >= e.cout + prog ? "suffisant ✓" : "INSUFFISANT : passez au robinet"}`, e.solde >= e.cout + prog ? "ok" : "ko");
+  } catch (e) { dire("cout", phrase(e), "ko"); throw e; }
+});
+
+$("bInterpreteur").onclick = garde(async () => {
+  $("bInterpreteur").disabled = true;
+  try {
+    const r = await p.deposerInterpreteur(compte, (etat, i) => {
+      if (etat === "signature") dire("etatInterpreteur", `MetaMask s'ouvre : vérifiez le réseau (${reseau().nom}) et le coût (~${montant(i.cout)} ${monnaie()}), puis confirmez.`, "att");
+      if (etat === "attente") { dire("etatInterpreteur", "Envoyée, en attente de confirmation… " + i.hash, "att", i.lien); journal("tx interpréteur " + i.hash); }
+    });
+    localStorage.setItem(memo("hote"), r.adresse); localStorage.setItem(memo("txHote"), r.hash);
+    dire("etatInterpreteur", `✓ Interpréteur déposé : ${r.adresse} (bloc ${r.bloc})`, "ok", p.lien("address", r.adresse));
+    journal("interpréteur " + r.adresse);
+  } catch (e) { dire("etatInterpreteur", phrase(e), "ko", e?.hash ? p.lien("tx", e.hash) : undefined); throw e; }
+  finally { await majCompte().catch(() => {}); }
+});
+
+$("bProgramme").onclick = garde(async () => {
+  const hote = localStorage.getItem(memo("hote"));
+  if (!hote) return;
+  $("bProgramme").disabled = true;
+  try {
+    const r = await p.deposerProgramme(compte, hote, (etat, i) => {
+      if (etat === "signature") dire("etatProgramme", `MetaMask s'ouvre : coût ~${montant(i.cout)} ${monnaie()}. Confirmez.`, "att");
+      if (etat === "attente") { dire("etatProgramme", "Envoyée, en attente… " + i.hash, "att", i.lien); journal("tx registre " + i.hash); }
+    });
+    dire("etatProgramme", `✓ Registre déposé : programme n°${r.id} (bloc ${r.bloc})`, "ok", p.lien("tx", r.hash));
+    // vérification : le registre répond (aucune inscription pour ce compte)
+    p.reseau = { ...p.reseau, deploiement: { registre: hote, programme: r.id, empreinteProgramme: art.programme.empreinte } };
+    // le noeud du portefeuille peut avoir un bloc de retard : on relit quelques fois avant de conclure
+    let n;
+    for (let essai = 0; ; essai++) {
+      try { n = await p.lecture("nombre", { qui: compte, jeu: 1, emplacement: 1 }); break; }
+      catch (e) { if (essai >= 14) throw e; await new Promise((ok) => setTimeout(ok, 2000)); }
+    }
+    journal(`le registre répond : nombre(…) = ${n}`);
+    const note = await fetch("/reseaux", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({
+      reseau: reseau().id, chainId: reseau().chainId, registre: hote, programme: r.id, bloc: r.bloc, deposant: compte,
+      txInterpreteur: localStorage.getItem(memo("txHote")), txProgramme: r.hash, empreinteProgramme: art.programme.empreinte,
+    }) }).then((x) => x.json());
+    if (!note.ok) throw new Error("adresse non notée : " + (note.erreur ?? "?"));
+    localStorage.removeItem(memo("hote")); localStorage.removeItem(memo("txHote"));
+    dire("resultat", `✓ Terminé. Interpréteur ${hote}, registre n°${r.id}, noté dans registre/reseaux.json. Les jeux proposent maintenant « Test : ${reseau().nom} ».`, "ok", p.lien("address", hote));
+  } catch (e) { dire("etatProgramme", phrase(e), "ko", e?.hash ? p.lien("tx", e.hash) : undefined); throw e; }
+  finally { await majCompte().catch(() => {}); }
+});
+
+init();
+</script>
+</body>
+</html>

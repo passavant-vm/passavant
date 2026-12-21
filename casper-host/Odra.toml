@@ -1,0 +1,2 @@
+[[contracts]]
+fqn = "pivot_host::PivotHost"

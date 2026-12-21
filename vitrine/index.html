@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Passavant : un programme, toutes les chaînes</title>
+<meta name="description" content="Machine virtuelle multichaîne expérimentale : un programme écrit une fois, exécuté par un interpréteur sur chaque chaîne.">
+<style>
+  :root { --fond: #f7f6f2; --texte: #1d1d1f; --doux: #5b5b63; --trait: #d9d6cc; --accent: #2f5d8a; --ok: #1f7a4d; --ko: #a3322a; --carte: #fff; }
+  @media (prefers-color-scheme: dark) { :root { --fond: #16171a; --texte: #ececef; --doux: #a3a3ad; --trait: #33343a; --accent: #7fb0e0; --ok: #5cc28f; --ko: #e07a70; --carte: #1f2024; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--fond); color: var(--texte); font: 17px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 52rem; margin: 0 auto; padding: 2rem 1.25rem 4rem; }
+  header { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; flex-wrap: wrap; }
+  h1 { font-size: 2rem; line-height: 1.2; margin: .5rem 0 .25rem; }
+  h2 { font-size: 1.3rem; margin: 2.5rem 0 .75rem; }
+  p.chapeau { font-size: 1.15rem; color: var(--doux); margin-top: 0; }
+  .langue button { font: inherit; font-size: .9rem; background: none; border: 1px solid var(--trait); color: var(--texte); padding: .2rem .6rem; border-radius: .4rem; cursor: pointer; }
+  .langue button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+  .avertissement { border-left: 3px solid var(--ko); padding: .5rem .9rem; background: var(--carte); font-size: .95rem; }
+  ol.etapes { padding-left: 1.3rem; } ol.etapes li { margin: .4rem 0; }
+  .schema { font: 14px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--carte); border: 1px solid var(--trait); border-radius: .5rem; padding: 1rem; overflow-x: auto; white-space: pre; }
+  .demo { background: var(--carte); border: 1px solid var(--trait); border-radius: .6rem; padding: 1.25rem; }
+  label { display: block; font-weight: 600; margin: .75rem 0 .3rem; }
+  textarea { width: 100%; min-height: 6.5rem; font: 14px/1.4 ui-monospace, Menlo, monospace; padding: .6rem; border: 1px solid var(--trait); border-radius: .4rem; background: var(--fond); color: var(--texte); }
+  select { font: inherit; padding: .25rem; background: var(--fond); color: var(--texte); border: 1px solid var(--trait); border-radius: .3rem; }
+  .boutons { display: flex; gap: .6rem; flex-wrap: wrap; margin-top: 1rem; }
+  .boutons button { font: inherit; padding: .5rem 1rem; border-radius: .4rem; border: 1px solid var(--accent); background: var(--accent); color: var(--fond); cursor: pointer; }
+  .boutons button.second { background: none; color: var(--accent); }
+  #resultat { margin-top: 1rem; font-weight: 600; min-height: 1.5rem; }
+  #resultat.ok { color: var(--ok); } #resultat.ko { color: var(--ko); }
+  .petit { font-size: .88rem; color: var(--doux); }
+  code, .empreinte { font-family: ui-monospace, Menlo, monospace; font-size: .85em; word-break: break-all; }
+  details { margin-top: 1rem; } summary { cursor: pointer; color: var(--accent); }
+  pre.trace { font: 12px/1.4 ui-monospace, Menlo, monospace; max-height: 18rem; overflow: auto; background: var(--fond); padding: .75rem; border-radius: .4rem; border: 1px solid var(--trait); }
+  table { border-collapse: collapse; width: 100%; font-size: .95rem; } td, th { text-align: left; padding: .35rem .5rem; border-bottom: 1px solid var(--trait); vertical-align: top; }
+  a { color: var(--accent); }
+  .jeu { display: inline-block; margin-top: .5rem; font-weight: 600; }
+  footer { margin-top: 3rem; font-size: .88rem; color: var(--doux); border-top: 1px solid var(--trait); padding-top: 1rem; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div class="petit">Passavant · <span data-fr>machine virtuelle multichaîne</span><span data-en hidden>multichain virtual machine</span></div>
+  <div class="langue" role="group" aria-label="Langue / Language">
+    <button type="button" data-choix="fr" aria-pressed="true">Français</button>
+    <button type="button" data-choix="en" aria-pressed="false">English</button>
+  </div>
+</header>
+
+<h1 data-fr>Un programme, écrit une fois, qui tourne sur toutes les chaînes</h1>
+<h1 data-en hidden>One program, written once, running on every chain</h1>
+<p class="chapeau" data-fr>Une machine virtuelle libre et expérimentale : le même code d'octets, exécuté par un interpréteur sur chaque blockchain, et comparé pas à pas à une machine de référence.</p>
+<p class="chapeau" data-en hidden>A free, experimental virtual machine. The same bytecode is run by an interpreter on each blockchain and compared, step by step, with a reference machine.</p>
+
+<p class="avertissement" data-fr><b>Expérimental, non audité, sans garantie.</b> Pas de jeton, pas de placement : seulement du code. N'y confiez pas de valeur réelle.</p>
+<p class="avertissement" data-en hidden><b>Experimental, unaudited, no warranty.</b> No token, no investment, just code. Do not trust it with real value.</p>
+
+<h2 data-fr>Le principe</h2><h2 data-en hidden>How it works</h2>
+<ol class="etapes" data-fr>
+  <li>On décrit un contrat au <b>format pivot</b> : son état, ses points d'entrée, ses erreurs. C'est du JSON, lisible par n'importe quel outil.</li>
+  <li>Le <b>compilateur</b> le transforme en un petit code d'octets (une machine à pile, avec des mots de 256 bits).</li>
+  <li>Chaque famille de chaînes a son <b>interpréteur</b>, déposé une fois : EVM, Solana, Cardano, Casper, CosmWasm, NEAR, Stellar, TON, ICP, Aptos, Sui, Algorand, Tezos, StarkNet…</li>
+  <li>Un <b>banc de conformité</b> rejoue les mêmes scénarios partout. Toute différence avec la machine de référence est un bogue.</li>
+</ol>
+<ol class="etapes" data-en hidden>
+  <li>A contract is described in the <b>pivot format</b>: its state, entry points and errors. It is plain JSON that any tool can read.</li>
+  <li>The <b>compiler</b> turns it into a small bytecode (a stack machine with 256-bit words).</li>
+  <li>Each chain family has one <b>interpreter</b>, deployed once: EVM, Solana, Cardano, Casper, CosmWasm, NEAR, Stellar, TON, ICP, Aptos, Sui, Algorand, Tezos, StarkNet…</li>
+  <li>A <b>conformance bench</b> replays the same scenarios everywhere. Any difference from the reference machine is a bug.</li>
+</ol>
+<div class="schema" aria-hidden="true">programme pivot (JSON) ──► compilateur ──► code d'octets ──┬─► interpréteur EVM
+                                                             ├─► interpréteur Solana
+           machine de référence ◄── comparaison des traces ──┼─► interpréteur Cardano
+                                                             └─► … une par famille</div>
+
+<h2 data-fr>Essayez : le registre de sauvegardes</h2><h2 data-en hidden>Try it: the save registry</h2>
+<p data-fr>L'exemple livré avec la machine. Chacun inscrit l'<b>empreinte</b> (SHA-256) d'une sauvegarde sous sa propre adresse. Plus tard, n'importe qui peut vérifier qu'elle n'a pas changé. La sauvegarde elle-même ne quitte jamais l'appareil.</p>
+<p data-en hidden>The example shipped with the machine. Each user records the <b>fingerprint</b> (SHA-256) of a save under their own address. Later, anyone can check that it has not changed. The save itself never leaves the device.</p>
+<p class="petit" data-fr>Ici, tout s'exécute <b>dans votre navigateur</b> : la vraie machine de référence et le vrai compilateur du dépôt, sans portefeuille, sans réseau, avec des comptes fictifs (« alice », « bob »).</p>
+<p class="petit" data-en hidden>Everything here runs <b>in your browser</b>: the repository's real reference machine and compiler, with no wallet, no network and only fictitious accounts ("alice", "bob").</p>
+
+<div class="demo">
+  <label for="sauvegarde"><span data-fr>La sauvegarde d'alice (texte ou JSON)</span><span data-en hidden>Alice's save (text or JSON)</span></label>
+  <textarea id="sauvegarde" spellcheck="false">{ "chapitre": 3, "lieu": "la tour", "objets": ["lanterne", "clé"] }</textarea>
+  <label for="emplacement"><span data-fr>Emplacement</span><span data-en hidden>Slot</span></label>
+  <select id="emplacement"></select>
+  <div class="petit"><span data-fr>Empreinte :</span><span data-en hidden>Fingerprint:</span> <span class="empreinte" id="empreinte">…</span></div>
+  <div class="boutons">
+    <button type="button" id="inscrire"><span data-fr>alice inscrit l'empreinte</span><span data-en hidden>alice records the fingerprint</span></button>
+    <button type="button" id="verifier" class="second"><span data-fr>bob vérifie le texte ci-dessus</span><span data-en hidden>bob checks the text above</span></button>
+    <button type="button" id="refaire" class="second"><span data-fr>Recommencer</span><span data-en hidden>Reset</span></button>
+  </div>
+  <div id="resultat" role="status" aria-live="polite"></div>
+  <p class="petit" data-fr>Inscrivez, modifiez une lettre du texte, puis vérifiez : la machine répond « modifiée ». Remettez le texte d'origine : « identique ».</p>
+  <p class="petit" data-en hidden>Record, change one letter in the text, then check: the machine answers "changed". Put the original text back: "identical".</p>
+  <details>
+    <summary><span data-fr>Ce que la machine a exécuté (trace)</span><span data-en hidden>What the machine ran (trace)</span></summary>
+    <pre class="trace" id="trace"></pre>
+  </details>
+  <details>
+    <summary><span data-fr>Le programme compilé</span><span data-en hidden>The compiled program</span></summary>
+    <table id="programme"></table>
+  </details>
+</div>
+
+<h2 data-fr>Voir en action</h2><h2 data-en hidden>See it in action</h2>
+<p data-fr>Le jeu <i>Wind of Power</i> s'en sert pour ses sauvegardes : le joueur peut inscrire l'empreinte d'une partie sur un réseau de test, avec son propre portefeuille.</p>
+<p data-en hidden>The game <i>Wind of Power</i> uses it for its saves: players can record a save's fingerprint on a test network with their own wallet.</p>
+<!-- URL à remplir quand le site du jeu sera public -->
+<a class="jeu" id="lien-jeu" href="https://matterxlab.com/"><span data-fr>Voir en action dans Wind of Power →</span><span data-en hidden>See it in action in Wind of Power →</span></a>
+
+<h2 data-fr>Où en est-on</h2><h2 data-en hidden>Status</h2>
+<table>
+  <tr><th data-fr>Vérifié</th><th data-en hidden>Verified</th><td data-fr>Interpréteurs de 14 familles (22 chaînes) comparés à la machine de référence sur des machines de test locales, avec des écarts connus (détail dans <code>CONFORMANCE.md</code>). Registre déposé sur trois réseaux de test EVM.</td><td data-en hidden>Interpreters for 14 families (22 chains) compared with the reference machine on local test machines, with known gaps (details in <code>CONFORMANCE.md</code>). Registry deployed on three EVM testnets.</td></tr>
+  <tr><th data-fr>Pas fait</th><th data-en hidden>Not done</th><td data-fr>Aucun audit. Aucun dépôt sur un réseau principal. Les interpréteurs hors EVM n'ont pas été déposés sur un réseau public.</td><td data-en hidden>No audit. No mainnet deployment. Interpreters outside the EVM family have not been deployed on a public network.</td></tr>
+</table>
+
+<footer>
+  <span data-fr>Code libre (licence en cours de choix). Auteur : matter-x. Aucune valeur, aucun rendement, aucune promesse : un outil pour développeurs.</span>
+  <span data-en hidden>Free software (license being chosen). Author: matter-x. No value, no yield, no promise: a tool for developers.</span>
+</footer>
+</main>
+
+<script src="moteur.js"></script>
+<script>
+"use strict";
+const P = window.Passavant;
+const $ = (id) => document.getElementById(id);
+const ZERO = "0x" + "0".repeat(64);
+
+// ── langue
+let langue = (navigator.language || "fr").startsWith("fr") ? "fr" : "en";
+try { langue = localStorage.getItem("vitrine:langue") || langue; } catch {}
+const T = {
+  fr: { inscrit: (n, e) => `✓ Inscrit dans l'emplacement ${e} (inscription n°${n}).`, identique: "✓ Identique : le texte correspond à l'empreinte inscrite.", modifiee: "✗ Modifiée : le texte ne correspond plus à l'empreinte inscrite.", absente: "Rien d'inscrit dans cet emplacement pour l'instant.", refus: (e) => `Refusé par le programme : ${e}`, panne: "La machine n'a pas pu se charger (moteur.js manquant ?).", octets: "taille du code d'octets", entrees: "points d'entrée", bloques: "bloqués", aucun: "aucun" },
+  en: { inscrit: (n, e) => `✓ Recorded in slot ${e} (record #${n}).`, identique: "✓ Identical: the text matches the recorded fingerprint.", modifiee: "✗ Changed: the text no longer matches the recorded fingerprint.", absente: "Nothing recorded in this slot yet.", refus: (e) => `Rejected by the program: ${e}`, panne: "The machine could not load (moteur.js missing?).", octets: "bytecode size", entrees: "entry points", bloques: "blocked", aucun: "none" },
+};
+function choisirLangue(l) {
+  langue = l; document.documentElement.lang = l;
+  try { localStorage.setItem("vitrine:langue", l); } catch {}
+  document.querySelectorAll("[data-fr]").forEach((n) => (n.hidden = l !== "fr"));
+  document.querySelectorAll("[data-en]").forEach((n) => (n.hidden = l !== "en"));
+  document.querySelectorAll("[data-choix]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.choix === l)));
+  afficherProgramme();
+}
+document.querySelectorAll("[data-choix]").forEach((b) => b.addEventListener("click", () => choisirLangue(b.dataset.choix)));
+
+// ── la machine
+const module = P && P.registre();
+let etapes = [];
+let horloge = 1_000;
+
+/** JSON canonique (clés triées) si le texte est du JSON, sinon le texte tel quel */
+function canonique(texte) {
+  const trier = (v) => Array.isArray(v) ? v.map(trier) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, trier(v[k])])) : v;
+  try { return JSON.stringify(trier(JSON.parse(texte))); } catch { return texte; }
+}
+const empreinteActuelle = () => P.empreinteTexte(canonique($("sauvegarde").value));
+const emplacement = () => Number($("emplacement").value);
+
+async function jouer(etape) {
+  const essai = [...etapes, etape];
+  const trace = await P.runOnVm(module, { name: "vitrine", accounts: { alice: 0, bob: 0 }, steps: essai });
+  $("trace").textContent = trace.map((t) => JSON.stringify(t)).join("\n");
+  const derniere = trace[trace.length - 1];
+  if (derniere.ok && etape.call === "enregistrer") etapes = essai; // seules les inscriptions réussies changent l'état
+  return derniere;
+}
+function dire(texte, classe) { const r = $("resultat"); r.textContent = texte; r.className = classe || ""; }
+
+async function inscrire() {
+  const e = emplacement();
+  const r = await jouer({ call: "enregistrer", from: "alice", args: { jeu: 1, emplacement: e, empreinte: empreinteActuelle(), chapitre: 1, version: 1, signature: ZERO }, at: (horloge += 10) });
+  dire(r.ok ? T[langue].inscrit(r.returned, e) : T[langue].refus(r.error), r.ok ? "ok" : "ko");
+}
+async function verifier() {
+  const e = emplacement();
+  const n = await jouer({ call: "nombre", from: "bob", args: { qui: "@alice", jeu: 1, emplacement: e } });
+  if (n.ok && String(n.returned) === "0") return dire(T[langue].absente, "");
+  const r = await jouer({ call: "verifier", from: "bob", args: { qui: "@alice", jeu: 1, emplacement: e, empreinte: empreinteActuelle() } });
+  if (!r.ok) return dire(T[langue].refus(r.error), "ko");
+  dire(r.returned === true ? T[langue].identique : T[langue].modifiee, r.returned === true ? "ok" : "ko");
+}
+function afficherProgramme() {
+  if (!P) return;
+  const p = P.compileProgram(module);
+  const bloques = p.entries.filter((x) => x.blocked).map((x) => x.name);
+  const t = T[langue];
+  $("programme").innerHTML = "";
+  const lignes = [[t.octets, `${(p.code.length - 2) / 2} octets`], [t.entrees, p.entries.map((x) => x.name).join(", ")], [t.bloques, bloques.join(", ") || t.aucun], ["code", p.code.slice(0, 98) + "…"]];
+  for (const [k, v] of lignes) { const tr = document.createElement("tr"); const th = document.createElement("th"); th.textContent = k; const td = document.createElement("td"); td.textContent = v; if (k === "code") td.className = "empreinte"; tr.append(th, td); $("programme").append(tr); }
+}
+
+if (!P) { dire(T[langue].panne, "ko"); }
+else {
+  for (let i = 1; i <= 5; i++) { const o = document.createElement("option"); o.value = String(i); o.textContent = String(i); $("emplacement").append(o); }
+  const majEmpreinte = () => ($("empreinte").textContent = empreinteActuelle());
+  $("sauvegarde").addEventListener("input", majEmpreinte);
+  $("inscrire").addEventListener("click", () => inscrire().catch((e) => dire(String(e), "ko")));
+  $("verifier").addEventListener("click", () => verifier().catch((e) => dire(String(e), "ko")));
+  $("refaire").addEventListener("click", () => { etapes = []; $("trace").textContent = ""; dire("", ""); });
+  majEmpreinte();
+}
+choisirLangue(langue);
+</script>
+</body>
+</html>

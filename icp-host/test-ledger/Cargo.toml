@@ -1,0 +1,15 @@
+[package]
+name = "pivot_test_ledger"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Grand livre ICRC-1 / ICRC-2 minimal, pour les essais de pivot_host_icp seulement"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+ic-cdk = "=0.20.3"
+candid = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"

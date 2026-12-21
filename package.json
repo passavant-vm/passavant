@@ -1,0 +1,50 @@
+{
+  "name": "passavant",
+  "version": "0.1.0",
+  "description": "Machine virtuelle multichaîne expérimentale : format pivot, compilateur en code d'octets, interpréteurs par chaîne, registre de sauvegardes.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=23.6"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts",
+    "conformance": "node src/conformance.ts",
+    "translation": "node src/translation-matrix.ts --write",
+    "test:translation": "node --test test/translation-matrix.externe-test.ts",
+    "test:algorand": "PIVOT_ALGORAND=1 node --test --test-force-exit test/algorand-host.test.ts",
+    "test:tezos": "PIVOT_TEZOS=1 node --test --test-force-exit test/tezos-host.test.ts",
+    "test:aptos": "PIVOT_APTOS=1 node --test --test-force-exit test/aptos-host.test.ts",
+    "test:sui": "PIVOT_SUI=1 node --test --test-force-exit test/sui-host.test.ts",
+    "test:isolation": "node --test --test-force-exit test/isolation.test.ts",
+    "test:conformance": "node --test --test-force-exit test/conformance.test.ts",
+    "test:anvil": "PIVOT_ANVIL=1 node --test test/evm-anchor.test.ts",
+    "test:casper": "PIVOT_CASPER=1 node --test --test-force-exit test/casper-anchor.test.ts",
+    "test:xahau": "PIVOT_XAHAU_RPC=${PIVOT_XAHAU_RPC:-http://127.0.0.1:5115} PIVOT_ZIG=${PIVOT_ZIG:-$HOME/.cache/pivot-tools/zig/zig-x86_64-linux-0.17.1/zig} node --test test/xahau-hook.test.ts test/xahau-anchor.test.ts",
+    "test:rippled": "PIVOT_RIPPLED=$HOME/.cache/pivot-tools/xrpl/pkg/opt/ripple/bin/rippled node --test --test-force-exit test/xrpl-node.test.ts",
+    "site": "node site/server.ts",
+    "test:validator": "PIVOT_VALIDATOR=1 PIVOT_SBF_ARCH=v3 node --test --test-force-exit test/solana-anchor.test.ts",
+    "test:externes": "node --test test/*.externe-test.ts"
+  },
+  "devDependencies": {
+    "@ethereumjs/vm": "^8.1.1",
+    "@lucid-evolution/lucid": "^0.8.9",
+    "@openzeppelin/contracts": "^5.6.1",
+    "@solana/web3.js": "^1.99.0",
+    "esbuild": "^0.28.2",
+    "ethers": "^6.17.0",
+    "solc": "^0.8.28",
+    "xrpl": "^4.7.0"
+  },
+  "private": true,
+  "author": "matter-x",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/passavant-vm/passavant.git"
+  },
+  "homepage": "https://github.com/passavant-vm/passavant#readme",
+  "bugs": {
+    "url": "https://github.com/passavant-vm/passavant/issues"
+  }
+}

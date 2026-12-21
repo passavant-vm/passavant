@@ -1,0 +1,11 @@
+{
+  "name": "pivot-algorand-host",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Interpréteur du format pivot pour Algorand (AVM) : contrat TEAL et dépendances de son banc d'essai local.",
+  "type": "module",
+  "license": "MIT",
+  "devDependencies": {
+    "algosdk": "3.9.0"
+  }
+}

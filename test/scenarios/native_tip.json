@@ -1,0 +1,14 @@
+{
+  "name": "séquestre natif sans date imposée (jouable sur un vrai nœud)",
+  "accounts": { "alice": "1000000000000000000000", "bob": "1000000000000000000000", "carol": "1000000000000000000000" },
+  "steps": [
+    { "call": "escrow_create", "from": "alice", "args": { "payee": "@bob", "seq": 7, "finish_after": 0 }, "value": 3000000 },
+    { "read": "escrow", "key": { "key": ["escrow", "@alice", 7] } },
+    { "call": "escrow_create", "from": "alice", "args": { "payee": "@bob", "seq": 7, "finish_after": 0 }, "value": 1000000 },
+    { "call": "escrow_finish", "from": "carol", "args": { "escrow_key": { "key": ["escrow", "@alice", 7] } }, "value": 1000000 },
+    { "call": "escrow_finish", "from": "carol", "args": { "escrow_key": { "key": ["escrow", "@alice", 7] } } },
+    { "read": "escrow", "key": { "key": ["escrow", "@alice", 7] } },
+    { "call": "escrow_finish", "from": "carol", "args": { "escrow_key": { "key": ["escrow", "@alice", 7] } } },
+    { "call": "escrow_cancel", "from": "alice" }
+  ]
+}

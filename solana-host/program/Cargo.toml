@@ -1,0 +1,20 @@
+[package]
+name = "pivot_host_solana"
+version = "0.1.0"
+edition = "2021"
+description = "Interpréteur du format pivot pour Solana : exécute les mêmes programmes que contracts/PivotHost.sol"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+solana-program = "2.3"
+primitive-types = { version = "0.12", default-features = false }
+
+[profile.release]
+overflow-checks = true
+lto = "fat"
+codegen-units = 1
+opt-level = 3
+
+[workspace]

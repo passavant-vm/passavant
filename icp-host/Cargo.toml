@@ -1,0 +1,43 @@
+[package]
+name = "pivot_host_icp"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.94"
+publish = false
+description = "Interpréteur du format pivot pour Internet Computer (ic-cdk) : exécute les mêmes programmes que contracts/PivotHost.sol"
+
+[workspace]
+members = [".", "test-ledger"]
+resolver = "2"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ic-cdk = "=0.20.3"
+candid = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
+ic-stable-structures = "=0.7.2"
+uint = { version = "0.10", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+ed25519-dalek = { version = "2.2", default-features = false }
+
+[dev-dependencies]
+# le client de PocketIC : même version que le serveur (16.1.0), donné par POCKET_IC_BIN
+pocket-ic = "=16.1.0"
+# (le type d'adresse que le client attend : reqwest::Url est url::Url)
+url = "2"
+serde_json = "1"
+ed25519-dalek = { version = "2.2", default-features = false }
+
+[profile.release]
+codegen-units = 1
+opt-level = 3
+lto = true
+debug = false
+panic = "abort"
+overflow-checks = true
+
+[profile.dev.package."*"]
+opt-level = 3

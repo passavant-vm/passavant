@@ -1,0 +1,4 @@
+build/
+artifacts/
+lib/pivot_host/scenario_*.ak
+plutus.json

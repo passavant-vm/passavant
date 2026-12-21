@@ -1,0 +1,17 @@
+{
+  "name": "séquestre natif : création, refus, libération",
+  "accounts": { "alice": 100, "bob": 0, "carol": 5, "dave": 0 },
+  "steps": [
+    { "call": "escrow_create", "from": "alice", "args": { "payee": "@bob", "seq": 7, "finish_after": 1000 }, "value": 30, "at": 500 },
+    { "read": "escrow", "key": { "key": ["escrow", "@alice", 7] } },
+    { "call": "escrow_create", "from": "alice", "args": { "payee": "@bob", "seq": 7, "finish_after": 1000 }, "value": 10, "at": 510 },
+    { "call": "escrow_create", "from": "carol", "args": { "payee": "@bob", "seq": 1, "finish_after": 0 }, "value": 6, "at": 520 },
+    { "call": "escrow_finish", "from": "bob", "args": { "escrow_key": { "key": ["escrow", "@alice", 7] } }, "at": 999 },
+    { "call": "escrow_finish", "from": "carol", "args": { "escrow_key": { "key": ["escrow", "@alice", 7] } }, "value": 1, "at": 1000 },
+    { "call": "escrow_finish", "from": "dave", "args": { "escrow_key": { "key": ["escrow", "@alice", 7] } }, "value": 1, "at": 1000 },
+    { "call": "escrow_finish", "from": "carol", "args": { "escrow_key": { "key": ["escrow", "@alice", 7] } }, "at": 1000 },
+    { "read": "escrow", "key": { "key": ["escrow", "@alice", 7] } },
+    { "call": "escrow_finish", "from": "carol", "args": { "escrow_key": { "key": ["escrow", "@alice", 7] } }, "at": 1001 },
+    { "call": "escrow_cancel", "from": "alice", "at": 1002 }
+  ]
+}

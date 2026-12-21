@@ -1,0 +1,9 @@
+name = "pivot/pivot_host"
+version = "0.1.0"
+plutus = "v3"
+description = "Interpréteur du format pivot pour Cardano : exécute les mêmes programmes que contracts/PivotHost.sol"
+
+[[dependencies]]
+name = "aiken-lang/stdlib"
+version = "v2.2.0"
+source = "github"

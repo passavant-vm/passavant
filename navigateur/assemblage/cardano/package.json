@@ -1,0 +1,13 @@
+{
+  "name": "uvm-assemblage-cardano",
+  "private": true,
+  "type": "module",
+  "description": "La bibliothèque officielle d Emurgo (transactions Cardano), assemblée : npm run assembler",
+  "dependencies": {
+    "@emurgo/cardano-serialization-lib-browser": "17.0.0",
+    "esbuild": "0.28.2"
+  },
+  "scripts": {
+    "assembler": "esbuild entree.mjs --bundle --format=esm --platform=browser --target=es2022 --minify --legal-comments=eof --outfile=../../cardano-csl.mjs && cp node_modules/@emurgo/cardano-serialization-lib-browser/cardano_serialization_lib_bg.wasm ../../cardano-csl.wasm"
+  }
+}
