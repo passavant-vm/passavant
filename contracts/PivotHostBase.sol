@@ -43,6 +43,7 @@ abstract contract PivotHostBase {
     error FeeRequired();
     error FeeTooHigh();
     error NotOwner();
+    error ZeroAddress();
     error Reentrancy();
     error CallTooDeep();
     error TextTooLong();
@@ -129,6 +130,7 @@ abstract contract PivotHostBase {
 
     function withdrawFees(address payable to) external {
         if (msg.sender != owner) revert NotOwner();
+        if (to == address(0)) revert ZeroAddress();
         if (_lock != 1) revert Reentrancy();
         uint256 amount = feesAccrued;
         feesAccrued = 0;
@@ -139,6 +141,7 @@ abstract contract PivotHostBase {
 
     function transferOwnership(address newOwner) external {
         if (msg.sender != owner) revert NotOwner();
+        if (newOwner == address(0)) revert ZeroAddress();
         emit OwnershipTransferred(owner, newOwner);
         owner = newOwner;
     }
