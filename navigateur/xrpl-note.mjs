@@ -3,7 +3,8 @@
 // XRPL (TEST, testnet) : la note de sauvegarde en mémo d'un paiement de 1 drop, sans dépendance.
 // Un compte XRPL ne peut pas se payer lui-même : le drop part vers l'adresse « trou noir » bien connue
 // rrrrrrrrrrrrrrrrrrrrBZbvji (ACCOUNT_ONE, dont personne n'a la clé) ; le mémo porte la note. Rien à déployer.
-// Relu sans clé par le JSON-RPC public (account_tx). Signé par GemWallet, par son protocole de page
+// Relu sans clé par un nœud public (account_tx) : par WebSocket sur un nœud qui garde tout l'historique, sinon par le
+// JSON-RPC. Signé par GemWallet, par son protocole de page
 // (window.postMessage GEM_WALLET_MSG_REQUEST / GEM_WALLET_MSG_RESPONSE, comme @gemwallet/api 3.x).
 
 export const PUITS = "rrrrrrrrrrrrrrrrrrrrBZbvji";
@@ -34,6 +35,26 @@ export function lireNoteXrpl(e, compte) {
   return null;
 }
 export const hashEntree = (e) => String(e?.hash ?? e?.tx?.hash ?? e?.tx_json?.hash ?? "").toUpperCase();
+
+/** une commande par WebSocket : rend le « result » du nœud, ou { error } comme le fait le JSON-RPC ; rejette si le nœud ne répond pas.
+ *  Sert à relire l'historique : les nœuds publics qui le gardent en entier n'ouvrent pas leur JSON-RPC aux pages web (pas de CORS). */
+export function commandeWs(url, command, params = {}, { WS = globalThis.WebSocket, delai = 10_000 } = {}) {
+  return new Promise((ok, ko) => {
+    let s, fini = false;
+    const fin = (f, v) => { if (fini) return; fini = true; clearTimeout(m); try { s?.close(); } catch { /* déjà fermé */ } f(v); };
+    const m = setTimeout(() => fin(ko, new Error("délai dépassé")), delai);
+    try { s = new WS(url); } catch (e) { return fin(ko, e instanceof Error ? e : new Error(String(e))); }
+    s.onopen = () => { try { s.send(JSON.stringify({ ...params, id: 1, command })); } catch (e) { fin(ko, e instanceof Error ? e : new Error(String(e))); } };
+    s.onmessage = (e) => {
+      let j;
+      try { j = JSON.parse(typeof e.data === "string" ? e.data : ""); } catch { return; }
+      if (j?.id !== 1) return;
+      fin(ok, j.status === "success" ? (j.result ?? {}) : { error: String(j.error ?? "erreur") });
+    };
+    s.onerror = () => fin(ko, new Error("connexion impossible"));
+    s.onclose = () => fin(ko, new Error("connexion fermée"));
+  });
+}
 
 /** échange avec GemWallet : rend { result, error } ; null si l'extension ne répond pas dans le délai */
 export function demandeGem(type, payload, { w = globalThis, delai = 300_000 } = {}) {

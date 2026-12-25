@@ -29,7 +29,7 @@
 import { b58enc, b58dec, MEMO, adresseValide as adresseSolanaValide, phantom } from "./solana-note.mjs";
 import { portefeuille as portefeuilleCardano, koios, HASH as HASH_CARDANO } from "./cardano-note.mjs";
 import { construireDeploy, signerDeploy, noteDuDeploy, erreurDuDeploy, CLE_CASPER, HASH_CASPER } from "./casper-deploy.mjs";
-import { PUITS as PUITS_XRPL, adresseXrpl, paiementNote, lireNoteXrpl, hashEntree, demandeGem, gemPresent } from "./xrpl-note.mjs";
+import { PUITS as PUITS_XRPL, adresseXrpl, paiementNote, lireNoteXrpl, hashEntree, demandeGem, gemPresent, commandeWs } from "./xrpl-note.mjs";
 import { ID_CHAINE_SHADOWNET, adresseTezos, contratTezos, operationNote, lireNoteTezos, demandeTemple, templePresent } from "./tezos-note.mjs";
 import { CHAINE_SEPOLIA, SELECTEUR_NOTE, SELECTEUR_SOLDE, JETON_STRK, felt, byteArray, lireByteArray, portefeuillesStarknet } from "./starknet-note.mjs";
 import { ID_CHAINE_TEST as ID_CHAINE_COSMOS, TYPE_ENVOI as TYPE_ENVOI_COSMOS, corps as corpsCosmos, infosAuth as infosAuthCosmos, txBrute as txBruteCosmos, base64 as base64Cosmos, deBase64 as deBase64Cosmos, infosChaine as infosChaineCosmos } from "./cosmos-note.mjs";
@@ -1693,6 +1693,7 @@ class PortefeuilleXrpl {
   constructor({ reseau, fenetre }) {
     this.reseau = reseau; this.art = { jeux: JEUX }; this.pas = 3000; this.essais = 30;
     this.w = fenetre ?? globalThis; this.adresse = null;
+    this.WS = undefined; this.delaiWs = 10_000; // essais : faux WebSocket ; false = sans WebSocket
   }
   present() { return true; }
   async appel(type, payload, delai = 300_000) {
@@ -1731,12 +1732,24 @@ class PortefeuilleXrpl {
     if (!r.ok) throw new ErreurPortefeuille("chaine", "XRPL " + r.status);
     return (await r.json())?.result ?? {};
   }
+  /** une page de l'historique d'un compte. Par WebSocket sur un nœud qui garde tout (reseau.ws), l'un après l'autre : le nœud
+   *  « rpc » ne garde qu'une heure de registres environ, et rendrait « aucune sauvegarde » pour une note plus ancienne.
+   *  Si aucun ne répond : erreur, jamais une liste vide. Sans reseau.ws (ancien catalogue) : le JSON-RPC, comme avant. */
+  async historique(params) {
+    const noeuds = [].concat(this.reseau.ws ?? []), WS = this.WS ?? globalThis.WebSocket;
+    if (!noeuds.length || typeof WS !== "function") return this.rpc("account_tx", params);
+    let derniere;
+    for (const url of noeuds) {
+      try { return await commandeWs(url, "account_tx", params, { WS, delai: this.delaiWs }); } catch (e) { derniere = e; }
+    }
+    throw new ErreurPortefeuille("chaine", "XRPL : historique injoignable (" + (derniere?.message ?? derniere) + ")");
+  }
   /** les notes envoyées par le compte : [{ point, hash }], de la plus ancienne à la plus récente */
   async lire(compte) {
     const l = [];
     let marker;
     for (let page = 0; page < 10; page++) {
-      const r = await this.rpc("account_tx", { account: compte, ledger_index_min: -1, ledger_index_max: -1, forward: true, limit: 200, ...(marker ? { marker } : {}) });
+      const r = await this.historique({ account: compte, ledger_index_min: -1, ledger_index_max: -1, forward: true, limit: 200, ...(marker ? { marker } : {}) });
       if (r.error === "actNotFound") return [];
       if (r.error) throw new ErreurPortefeuille("chaine", "XRPL " + r.error);
       for (const e of r.transactions ?? []) {

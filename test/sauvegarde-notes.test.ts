@@ -1142,8 +1142,24 @@ describe("XRPL testnet : note en mémo d'un paiement de 1 drop vers le trou noir
     assert.equal(XR.lireNoteXrpl({ ...e, tx: { ...tx, Destination: autre } }, moi), null);
     assert.ok(XR.adresseXrpl(moi)); assert.ok(XR.adresseXrpl(XR.PUITS)); assert.ok(!XR.adresseXrpl("0x" + "a".repeat(40))); assert.ok(!XR.adresseXrpl("r0OIl" + "a".repeat(25)));
   });
-  function monde({ refuser = false, solde = 100_000_000, absent = false, reseauGem = "Testnet", echec = false } = {}) {
-    const txs: any[] = [], envois: any[] = [];
+  // ws : "ok" (le premier nœud répond), "premier" (le premier ne répond pas), "tous" (aucun ne répond), "sans" (navigateur sans WebSocket)
+  function monde({ refuser = false, solde = 100_000_000, absent = false, reseauGem = "Testnet", echec = false, ws = "ok" } = {}) {
+    const txs: any[] = [], envois: any[] = [], ouverts: string[] = [], http = { historique: 0 };
+    const pages = (compte: string) => txs.filter((t) => t.Account === compte).map((t) => ({ tx: t, meta: t.meta, validated: true }));
+    class FauxWS {
+      onopen: any; onmessage: any; onerror: any; onclose: any;
+      constructor(url: string) {
+        ouverts.push(url);
+        queueMicrotask(() => (ws === "tous" || (ws === "premier" && url === R.ws[0]) ? this.onerror?.({}) : this.onopen?.()));
+      }
+      send(texte: string) {
+        const { id, command, ...q } = JSON.parse(texte);
+        assert.equal(command, "account_tx");
+        const corps = q.account === moi || pages(q.account).length ? { id, status: "success", type: "response", result: { transactions: pages(q.account) } } : { id, status: "error", type: "response", error: "actNotFound" };
+        queueMicrotask(() => this.onmessage?.({ data: JSON.stringify(corps) }));
+      }
+      close() {}
+    }
     const ecouteurs = new Set<any>();
     const w: any = {
       location: { origin: "http://127.0.0.1:8092" }, document: { title: "Aelora" },
@@ -1169,19 +1185,22 @@ describe("XRPL testnet : note en mémo d'un paiement de 1 drop vers le trou noir
       assert.equal(String(u), R.rpc);
       const { method, params: [p] } = JSON.parse(init.body);
       if (method === "account_info") return Response.json({ result: p.account === moi ? { account_data: { Account: moi, Balance: String(solde), OwnerCount: 0 } } : { error: "actNotFound" } });
-      if (method === "account_tx") return Response.json({ result: { transactions: txs.filter((t) => t.Account === p.account).map((t) => ({ tx: t, meta: t.meta, validated: true })) } });
+      if (method === "account_tx") { http.historique++; return Response.json({ result: { transactions: pages(p.account) } }); }
       if (method === "tx") { const t = txs.find((x) => x.hash === p.transaction); return Response.json({ result: t ? { ...t, validated: true } : { error: "txnNotFound" } }); }
       throw new Error("méthode inattendue " + method);
     }) as typeof fetch;
     const pf: any = M.creerPortefeuille({ reseau: R, fenetre: w } as any);
-    pf.pas = 0;
-    return { p: pf, txs, envois };
+    pf.pas = 0; pf.WS = ws === "sans" ? false : FauxWS; pf.delaiWs = 50;
+    return { p: pf, txs, envois, ouverts, http };
   }
   it("GemWallet signe ; le nœud rend la note ; les autres comptes sont ignorés", async () => {
-    const { p, txs, envois } = monde();
+    const { p, txs, envois, ouverts, http } = monde();
     assert.equal(await p.adresseSiConnecte(), null);
     const etats: string[] = [];
     const r = await p.enregistrer(point({ signature: SIG }), (e: string) => etats.push(e));
+    // l'historique se lit par WebSocket sur le nœud qui garde tout ; le nœud HTTP (une heure de registres) n'est pas interrogé
+    assert.deepEqual([...new Set(ouverts)], [R.ws[0]]); assert.equal(http.historique, 0);
+    assert.deepEqual(await p.lire(autre), []); // compte jamais activé : actNotFound, donc aucune note
     assert.deepEqual(etats, ["connexion", "preparation", "signature", "attente"]);
     assert.equal(envois.length, 1); assert.equal(envois[0].destination, XR.PUITS); assert.equal(envois[0].amount, "1");
     assert.deepEqual({ numero: r.numero, compte: r.compte }, { numero: 1, compte: moi });
@@ -1199,5 +1218,57 @@ describe("XRPL testnet : note en mémo d'un paiement de 1 drop vers le trou noir
       await assert.rejects(m.p.enregistrer(point()), (e: any) => e.code === code, code);
       assert.equal(m.envois.length, n, code);
     }
+  });
+  it("historique : le premier nœud ne répond pas, le second est interrogé", async () => {
+    assert.deepEqual(R.ws, ["wss://s.altnet.rippletest.net:51233", "wss://clio.altnet.rippletest.net:51233"]);
+    const { p, ouverts, http } = monde({ ws: "premier" });
+    assert.equal((await p.enregistrer(point({ signature: SIG }))).numero, 1);
+    assert.deepEqual(await p.verifier(moi, point()), { etat: "identique", nombre: 1, signature: SIG });
+    assert.ok(ouverts.includes(R.ws[0]) && ouverts.includes(R.ws[1])); assert.equal(http.historique, 0);
+  });
+  it("historique : aucun nœud ne répond → erreur « chaine », jamais « aucune sauvegarde » ; le nœud HTTP n'est pas interrogé à la place", async () => {
+    const { p, http } = monde({ ws: "tous" });
+    assert.equal((await p.enregistrer(point({ signature: SIG }))).numero, 1); // l'envoi n'est pas bloqué par la lecture
+    await assert.rejects(p.verifier(moi, point()), (e: any) => e.code === "chaine" && /historique injoignable/.test(e.message));
+    await assert.rejects(p.lire(moi), (e: any) => e.code === "chaine");
+    assert.equal(http.historique, 0);
+  });
+  it("historique : sans WebSocket, ou catalogue sans « ws », le JSON-RPC sert comme avant", async () => {
+    const a = monde({ ws: "sans" });
+    await a.p.enregistrer(point({ signature: SIG }));
+    assert.deepEqual(await a.p.verifier(moi, point()), { etat: "identique", nombre: 1, signature: SIG });
+    assert.ok(a.http.historique > 0); assert.equal(a.ouverts.length, 0);
+    const b = monde();
+    b.p.reseau = { ...R, ws: undefined };
+    await b.p.enregistrer(point({ signature: SIG }));
+    assert.equal((await b.p.verifier(moi, point())).etat, "identique");
+    assert.ok(b.http.historique > 0); assert.equal(b.ouverts.length, 0);
+  });
+  it("commandeWs : résultat, erreur du nœud, nœud muet, connexion refusée, réponse d'une autre demande ignorée", async () => {
+    const faux = (comportement: string) => class {
+      onopen: any; onmessage: any; onerror: any; onclose: any; ferme = false;
+      constructor(_url: string) {
+        if (comportement === "exception") throw new Error("adresse refusée");
+        queueMicrotask(() => (comportement === "refus" ? this.onerror?.({}) : comportement === "ferme" ? this.onclose?.({}) : this.onopen?.()));
+      }
+      send(texte: string) {
+        const d = JSON.parse(texte);
+        assert.deepEqual([d.id, d.command, d.account], [1, "account_tx", moi]);
+        if (comportement === "muet") return;
+        const dire = (o: any) => queueMicrotask(() => this.onmessage?.({ data: typeof o === "string" ? o : JSON.stringify(o) }));
+        if (comportement === "bruit") { dire("pas du json"); dire({ id: 7, status: "success", result: { transactions: ["autre"] } }); }
+        dire(comportement === "erreur" ? { id: 1, status: "error", error: "actNotFound" } : { id: 1, status: "success", result: { transactions: [] } });
+      }
+      close() { this.ferme = true; }
+    } as any;
+    const u = "wss://exemple.invalid";
+    assert.deepEqual(await XR.commandeWs(u, "account_tx", { account: moi }, { WS: faux("ok") }), { transactions: [] });
+    assert.deepEqual(await XR.commandeWs(u, "account_tx", { account: moi }, { WS: faux("bruit") }), { transactions: [] });
+    assert.deepEqual(await XR.commandeWs(u, "account_tx", { account: moi, id: 9, command: "autre" }, { WS: faux("ok") }), { transactions: [] }); // id et command ne se remplacent pas
+    assert.deepEqual(await XR.commandeWs(u, "account_tx", { account: moi }, { WS: faux("erreur") }), { error: "actNotFound" });
+    await assert.rejects(XR.commandeWs(u, "account_tx", { account: moi }, { WS: faux("muet"), delai: 20 }), /délai dépassé/);
+    await assert.rejects(XR.commandeWs(u, "account_tx", { account: moi }, { WS: faux("refus") }), /connexion impossible/);
+    await assert.rejects(XR.commandeWs(u, "account_tx", { account: moi }, { WS: faux("ferme") }), /connexion fermée/);
+    await assert.rejects(XR.commandeWs(u, "account_tx", { account: moi }, { WS: faux("exception") }), /adresse refusée/);
   });
 });

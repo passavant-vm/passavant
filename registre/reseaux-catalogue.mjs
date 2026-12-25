@@ -155,6 +155,9 @@ export const CATALOGUE = [
     portefeuille: "GemWallet (extension open source, gemwallet.app)", portefeuilleCourt: "GemWallet", reseauGem: "Testnet",
     // la note : mémo d'un paiement de 1 drop vers rrrrrrrrrrrrrrrrrrrrBZbvji (trou noir, personne n'en a la clé)
     monnaie: { name: "XRP", symbol: "XRP", decimals: 6 }, rpc: "https://testnet.xrpl-labs.com",
+    // l'historique d'un compte se relit par la prise « wss » : le nœud « rpc » ci-dessus répond aux pages web mais ne garde qu'une heure
+    // de registres environ ; ceux de Ripple gardent tout, sans en-tête CORS sur leur JSON-RPC (mesuré le 25/12/2026)
+    ws: ["wss://s.altnet.rippletest.net:51233", "wss://clio.altnet.rippletest.net:51233"],
     explorateur: "https://testnet.xrpl.org", lienTx: "https://testnet.xrpl.org/transactions/{tx}", robinet: "https://xrpl.org/resources/dev-tools/xrp-faucets",
   },
   // ── autres familles : décrites, pas encore branchées (portefeuille du joueur indiqué) ──
